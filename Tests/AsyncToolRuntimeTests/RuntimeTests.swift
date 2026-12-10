@@ -353,6 +353,28 @@ final class RuntimeTests: XCTestCase {
         await runtime.advance(to: mainCursor)
         let offeredBack = await runtime.pendingDeliveries().map(\.content)
         XCTAssertEqual(offeredBack, ["for chat 1"])
+        // Fetched in chat 1, but the user switches chats before the send is
+        // acknowledged: the acknowledgement must not land from the other chat.
+        await runtime.advance(to: otherChat)
+        let ackAfterSwitch = await runtime.acknowledge([toolID("toolu_1")])
+        XCTAssertEqual(ackAfterSwitch, 0)
+    }
+
+    func testOnlyResultsThatWereOfferedCanBeAcknowledged() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan])
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        scan.completeNext(with: .success(ToolOutput("done")))
+        await eventually { await runtime.phase(of: "toolu_1") == .settled }
+        // Acknowledging straight from a snapshot, before pendingDeliveries()
+        // offered it, would mark a result delivered that the model never got.
+        let early = await runtime.acknowledge([toolID("toolu_1")])
+        XCTAssertEqual(early, 0)
+        let offered = await runtime.pendingDeliveries().map(\.id)
+        XCTAssertEqual(offered, [toolID("toolu_1")])
+        let acknowledged = await runtime.acknowledge(offered)
+        XCTAssertEqual(acknowledged, 1)
     }
 
     func testCloseSessionCancelsUnfinishedCallsAndDropsUnsentResults() async throws {
@@ -448,6 +470,19 @@ final class RuntimeTests: XCTestCase {
         let retried = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
         XCTAssertEqual(retried, .duplicate(toolID("toolu_1"), phase: .running))
         XCTAssertNil(retried.immediateReply)
+    }
+
+    func testRejectedIDKeepsItsRejectionAfterShutdown() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan], configuration: RuntimeConfiguration(maxInputBytes: 16))
+        let tooBig = call("toolu_1", "scan", .string(String(repeating: "x", count: 64)))
+        let first = await runtime.submit(tooBig, cursor: mainCursor)
+        XCTAssertEqual(first, .rejected(toolID("toolu_1"), .inputTooLarge))
+        await runtime.shutdown()
+        // The model already has the "too large" error: a stream retry must not now
+        // get a different one ("the runtime has stopped").
+        let retried = await runtime.submit(tooBig, cursor: mainCursor)
+        XCTAssertEqual(retried, .rejected(toolID("toolu_1"), .inputTooLarge))
     }
 
     func testJournalWriteFailureAfterAcceptanceIsCountedAndHealedByTheNextWrite() async throws {

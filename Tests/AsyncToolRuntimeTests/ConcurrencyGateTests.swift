@@ -40,10 +40,11 @@ final class ConcurrencyGateTests: XCTestCase {
             // Wait until this waiter is in line before starting the next one.
             await eventually { await gate.waiting == index + 1 }
         }
-        for _ in 0..<4 {
+        for served in 1...4 {
+            // Count up from a known number: reading the count after release()
+            // would race with the woken waiter appending first.
             await gate.release()
-            let before = await order.values.count
-            await eventually { await order.values.count == before + 1 }
+            await eventually { await order.values.count == served }
         }
         for task in tasks { try await task.value }
         let served = await order.values

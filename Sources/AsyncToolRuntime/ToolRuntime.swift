@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Runs an in-app agent's slow, local tools while the model keeps working.
@@ -56,9 +57,14 @@ public actor ToolRuntime {
     private var unsaved = false
     /// Recent rejections, so a repeated `tool_use_id` gets the same answer
     /// instead of being accepted after the model was already sent an error.
-    /// Bounded (oldest first); not journaled.
-    private var rejections: [ToolUseID: (toolName: String, input: JSONValue, reason: RejectReason)] = [:]
+    /// Bounded (oldest first), keyed to a fixed-size fingerprint of the call so an
+    /// oversized input is never kept; not journaled.
+    private var rejections: [ToolUseID: (fingerprint: SHA256.Digest, reason: RejectReason)] = [:]
     private var rejectionOrder: [ToolUseID] = []
+    /// Ids `pendingDeliveries()` has offered and not yet seen acknowledged. Only
+    /// these can be acknowledged, so a result the model never received cannot be
+    /// marked delivered.
+    private var offered: Set<ToolUseID> = []
 
     /// What the journal held when this runtime was created, after repair.
     public nonisolated let recovery: RecoveryReport
@@ -128,15 +134,16 @@ public actor ToolRuntime {
             }
             return .duplicate(call.id, phase: existing.phase)
         }
-        guard !isShutDown else { return .rejected(call.id, .shutDown) }
         if let earlier = rejections[call.id] {
             // The model already has an error for this id: give the same answer,
-            // even if capacity or the journal has recovered since.
-            guard earlier.toolName == call.toolName, earlier.input == call.input else {
+            // even if capacity or the journal has recovered, or the runtime has
+            // shut down, since.
+            guard earlier.fingerprint == Self.fingerprint(call) else {
                 return .rejected(call.id, .conflictingDuplicate)
             }
             return .rejected(call.id, earlier.reason)
         }
+        guard !isShutDown else { return .rejected(call.id, .shutDown) }
         if let reason = admissionFailure(for: call, cursor: callCursor) {
             return reject(call, reason)
         }
@@ -171,7 +178,7 @@ public actor ToolRuntime {
     /// Remembers the rejection (bounded, oldest dropped first) and returns it.
     private func reject(_ call: ToolCall, _ reason: RejectReason) -> SubmitReply {
         if rejections[call.id] == nil { rejectionOrder.append(call.id) }
-        rejections[call.id] = (call.toolName, call.input, reason)
+        rejections[call.id] = (Self.fingerprint(call), reason)
         let limit = max(1, configuration.maxRetainedHandedOffJobs)
         while rejectionOrder.count > limit, !rejectionOrder.isEmpty {
             let oldest = rejectionOrder.removeFirst()
@@ -312,24 +319,29 @@ public actor ToolRuntime {
     public func pendingDeliveries() -> [OutgoingToolResult] {
         if unsaved { retrySave() }
         guard !unsaved else { return [] }
-        return records.values
+        let batch = records.values
             .filter { $0.phase == .settled && $0.delivery == .pending && $0.cursor == cursor }
             .sorted { ($0.settledSequence ?? 0, $0.submittedSequence) < ($1.settledSequence ?? 0, $1.submittedSequence) }
             .compactMap { record in
                 record.outcome.map { OutgoingToolResult(id: record.id, toolName: record.toolName, outcome: $0) }
             }
+        offered.formUnion(batch.map(\.id))
+        return batch
     }
 
-    /// Marks results as sent. Ids that are not owed to the current session and
-    /// branch are ignored. Returns how many were newly marked.
+    /// Marks results as sent. Pass only ids `pendingDeliveries()` returned (in
+    /// this process): any other id, or one not owed to the current session and
+    /// branch, is ignored, so a result the model never received cannot be marked
+    /// delivered. Returns how many were newly marked.
     @discardableResult
     public func acknowledge(_ ids: [ToolUseID]) -> Int {
         guard !isShutDown else { return 0 }
         var count = 0
-        for id in Set(ids) {
+        for id in Set(ids) where offered.contains(id) {
             guard let record = records[id], record.cursor == cursor,
                   case .success(let next) = record.applying(.markDelivered) else { continue }
             records[id] = next
+            offered.remove(id)
             count += 1
         }
         guard count > 0 else { return 0 }
@@ -650,6 +662,17 @@ public actor ToolRuntime {
             guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }
             guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }
         }
+    }
+
+    /// A fixed-size fingerprint of a call's tool name and input, for recognising
+    /// a repeat without keeping the input itself.
+    static func fingerprint(_ call: ToolCall) -> SHA256.Digest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = Data(call.toolName.utf8)
+        data.append(0)
+        data.append((try? encoder.encode(call.input)) ?? Data("unencodable".utf8))
+        return SHA256.hash(data: data)
     }
 
     static func bump(_ value: Int, by amount: Int = 1) -> Int {

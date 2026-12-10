@@ -117,9 +117,14 @@ final class ScriptedExecutor: ToolExecutor, @unchecked Sendable {
         return true
     }
 
-    /// Finishes every in-flight call, so no continuation outlives a test.
+    /// Finishes the calls in flight right now, and only those. Finishing one can
+    /// free a slot for a queued call; that call must not be finished by the same
+    /// sweep, or a test waiting for it to be in flight would wait forever.
     func completeAll() {
-        while completeNext(with: .success(ToolOutput("drained"))) {}
+        let count = inFlight
+        for _ in 0..<count {
+            completeNext(with: .success(ToolOutput("drained")))
+        }
     }
 }
 

@@ -107,6 +107,10 @@ run submit-current-branch   $S/ToolRuntime.swift 'guard callCursor == cursor els
 run submit-capacity         $S/ToolRuntime.swift 'guard pending < configuration.maxPendingJobs else' 'guard true else'
 run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .unencodableInput }' ''
 run rejection-remembered    $S/ToolRuntime.swift 'if let earlier = rejections[call.id] {' 'if let earlier = rejections[call.id], false {'
+run rejection-fingerprint   $S/ToolRuntime.swift 'guard earlier.fingerprint == Self.fingerprint(call) else {' 'guard true else {'
+run rejection-before-shutdown $S/ToolRuntime.swift '        if let earlier = rejections[call.id] {' '        guard !isShutDown else { return .rejected(call.id, .shutDown) }
+        if let earlier = rejections[call.id] {'
+run ack-offered-only        $S/ToolRuntime.swift 'for id in Set(ids) where offered.contains(id) {' 'for id in Set(ids) {'
 run approve-launches        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
         launchWorker(for: id)' 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }'
 run approve-journaled       $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }

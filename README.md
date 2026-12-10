@@ -94,6 +94,8 @@ case .accepted, .awaitingApproval:
 case .rejected(_, .conflictingDuplicate):
     log("tool_use \(id) reused with different input")   // owed a real answer already: send nothing
 case .rejected(_, let reason):
+    // A repeat of a remembered rejection looks the same: skip the send if your
+    // transcript already holds a tool_result for this id.
     send(toolResult: id, content: reason.modelFacingText, isError: true)
 case .duplicate(_, let phase) where phase != .settled:
     break   // still running: your earlier "running" stands (resend it only if your transcript lost it)
@@ -108,7 +110,7 @@ guard chat.cursor == cursorAtFetch else { return }   // the user moved on while 
 for result in batch {
     send(toolResult: result.id, content: result.content, isError: result.isError)
 }
-await runtime.acknowledge(batch.map(\.id))
+await runtime.acknowledge(batch.map(\.id))   // only ids pendingDeliveries() returned are accepted
 
 // The user edited a message at or before the tool calls (new branch), or opened another chat:
 await runtime.advance(to: newCursor)
@@ -121,7 +123,7 @@ Approval is state, not a callback: a call whose policy asks for approval sits in
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.3.0")
+.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.3.1")
 ```
 
 ## Design decisions and what I rejected
@@ -160,7 +162,7 @@ Add it with Swift Package Manager:
 - **Owed results of other chats count against the limit.** Results owed to a chat the user has left wait for it, and count toward `maxPendingJobs` until they are delivered or `closeSession` drops them. A host with many chats should call `closeSession` for chats it closes.
 - **While the journal cannot be written, results wait.** `hasUnsavedChanges` tells you when; `pendingDeliveries()` retries the write each time you call it (a failed retry does not wake observers, so delivering on every `observe()` snapshot does not spin).
 - **Snapshots can be ahead of disk.** `observe()` shows memory. While `hasUnsavedChanges` is true, outcomes on screen are provisional: a crash before the next successful write recovers from the older state.
-- **Rejections are remembered in memory only.** A repeated `tool_use_id` gets the same rejection while the runtime remembers it (up to `maxRetainedHandedOffJobs` of them). They are not journaled (a `journalUnavailable` rejection could not be), so after a relaunch a resubmitted rejected id is evaluated afresh: do not resubmit a `tool_use` you have already answered with an error.
+- **Rejections are remembered in memory only.** A repeated `tool_use_id` gets the same rejection while the runtime remembers it (up to `maxRetainedHandedOffJobs` of them, at least one; each kept as a fixed-size fingerprint, never the input itself). They are not journaled (a `journalUnavailable` rejection could not be), so after a relaunch a resubmitted rejected id is evaluated afresh: do not resubmit a `tool_use` you have already answered with an error.
 - **Approvals do not expire.** Calls waiting for the user count toward `maxPendingJobs` until they are approved, denied or cancelled. If users may ignore approval prompts, cancel stale ones.
 - **Compaction forgets.** After a finished record is compacted (oldest first, beyond `maxRetainedHandedOffJobs`), a duplicate of that `tool_use_id` is treated as new. Real duplicates come from retries within seconds; size the limit to your traffic.
 - **Cancellation is cooperative.** `cancel` and timeouts cancel the tool's task, and the model is told the tool was asked to stop. A tool that ignores cancellation keeps running (and keeps its slot) until it returns, and may still act; its result is discarded and counted in `metrics.lateResultsDiscarded`.

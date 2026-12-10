@@ -41,7 +41,9 @@ public enum SubmitReply: Hashable, Sendable {
     case duplicate(ToolUseID, phase: JobPhase)
     /// Not journaled and not started. A repeat of the same id with the same input
     /// gets the same rejection while this runtime remembers it (see the README's
-    /// limits: rejections are not journaled).
+    /// limits: rejections are not journaled). A repeat looks like a first
+    /// rejection: send its error only if your transcript does not already hold a
+    /// `tool_result` for this id.
     case rejected(ToolUseID, RejectReason)
 
     /// What to put in the `tool_result` you send now, or nil to send nothing new.
