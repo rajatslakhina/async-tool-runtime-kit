@@ -83,7 +83,7 @@ public enum RejectReason: String, Hashable, Sendable {
         case .journalUnavailable: return "The app could not record this tool call, so it was not started."
         case .unencodableInput: return "The tool input contains a number that is not finite."
         case .inputTooLarge: return "The tool input is too large for this app to accept."
-        case .notCurrentConversation: return "This tool call belongs to an earlier version of the conversation."
+        case .notCurrentConversation: return "This tool call does not belong to the conversation that is open in the app."
         case .shutDown: return "The tool runtime has stopped."
         }
     }

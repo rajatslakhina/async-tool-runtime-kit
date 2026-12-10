@@ -171,14 +171,18 @@ func call(_ id: String, _ tool: String, _ input: JSONValue = .object([:])) -> To
     ToolCall(id: toolID(id), toolName: tool, input: input)
 }
 
-/// Polls `condition` until it holds or about ten seconds pass (generous, for a
-/// loaded CI runner under Thread Sanitizer; a passing condition returns at once).
+/// Polls `condition` until it holds or the budget runs out: about ten seconds by
+/// default (generous, for a loaded CI runner under Thread Sanitizer; a passing
+/// condition returns at once). `scripts/mutation-check.sh` sets
+/// `EVENTUALLY_BUDGET_MS` lower so each mutant fails fast; its unmutated baseline
+/// runs with the same budget and must pass.
 func eventually(
     _ message: String = "condition never became true",
     file: StaticString = #filePath, line: UInt = #line,
     _ condition: @Sendable () async -> Bool
 ) async {
-    for _ in 0..<10_000 {
+    let budget = ProcessInfo.processInfo.environment["EVENTUALLY_BUDGET_MS"].flatMap(Int.init) ?? 10_000
+    for _ in 0..<max(1, budget) {
         if await condition() { return }
         try? await Task.sleep(for: .milliseconds(1))
     }

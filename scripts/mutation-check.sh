@@ -14,6 +14,9 @@
 # working tree, so an interrupted run (even SIGKILL) or a concurrent
 # `git add` cannot capture a mutant.
 set -u
+# Tests poll with `eventually`; a shorter budget makes each mutant fail fast.
+# The unmutated baseline below runs with the same budget and must pass.
+export EVENTUALLY_BUDGET_MS=${EVENTUALLY_BUDGET_MS:-3000}
 for tool in swift python3 perl rsync; do
   command -v "$tool" > /dev/null 2>&1 || { echo "$tool is required"; exit 255; }
 done
@@ -141,7 +144,7 @@ run compaction              $S/ToolRuntime.swift 'for record in oldest { records
 run recover-interrupted     $S/ToolRuntime.swift 'repaired = settle(record, .interrupted)' 'repaired = record'
 run recover-rerun-policy    $S/ToolRuntime.swift 'if executor.policy.interruption == .rerunFromStart,' 'if false,'
 run recover-unknown-tool    $S/ToolRuntime.swift 'if record.phase != .settled, executors[record.toolName] == nil {' 'if false {'
-run recover-not-started     $S/ToolRuntime.swift 'report.notYetStarted.append(record.id)' ''
+run recover-not-started     $S/ToolRuntime.swift 'report.notYetStarted.append(record.id)' 'break'
 run resume-launches         $S/ToolRuntime.swift 'launchWorker(for: record.id)' '_ = record'
 
 # Policy, gate, journal, ids
