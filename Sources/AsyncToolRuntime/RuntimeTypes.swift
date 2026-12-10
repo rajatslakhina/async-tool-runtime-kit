@@ -112,7 +112,9 @@ public struct RecoveryReport: Hashable, Sendable {
     public internal(set) var awaitingApproval: [ToolUseID] = []
     /// Their tool is no longer registered; settled as failed.
     public internal(set) var unknownTool: [ToolUseID] = []
-    /// Settled before the process died and still owed to the model.
+    /// Settled before the process died and still owed to the model. (Calls this
+    /// recovery settled are listed under `interrupted` and `unknownTool`; they are
+    /// owed too.)
     public internal(set) var undelivered: [ToolUseID] = []
 
     public init() {}
@@ -131,9 +133,14 @@ public struct RuntimeMetrics: Hashable, Sendable {
     /// Results that arrived after the call had already settled (timed out, or
     /// cancelled) and were discarded. The first outcome always wins.
     public internal(set) var lateResultsDiscarded = 0
-    /// Journal writes that threw. A failed write of a submit, an approval or a
-    /// start undoes that change (see `ToolRuntime`); any other failed write keeps
-    /// the in-memory state, and the next successful write stores the full set.
+    /// Tools that stopped because their attempt was cancelled (a timeout,
+    /// `cancel`, an abandoned branch) and returned after the call had settled.
+    /// Expected, and not counted as late results.
+    public internal(set) var cancelledAttemptsReturned = 0
+    /// Journal writes that threw. A failed write of a submit, an approval, a
+    /// denial, a cancellation, `endSession` or a start means that change is not
+    /// made. Any other failed write keeps the in-memory state, offers no results
+    /// until a later write succeeds, and that write stores the full set.
     public internal(set) var journalWriteFailures = 0
     /// Records removed by the retention limit.
     public internal(set) var recordsCompacted = 0

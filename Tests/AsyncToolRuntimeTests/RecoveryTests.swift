@@ -53,7 +53,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(report.interrupted, [toolID("toolu_export")])
         XCTAssertEqual(report.awaitingApproval, [toolID("toolu_ask")])
         XCTAssertEqual(report.unknownTool, [toolID("toolu_gone")])
-        XCTAssertEqual(Set(report.undelivered), [toolID("toolu_export"), toolID("toolu_gone"), toolID("toolu_owed")])
+        XCTAssertEqual(report.undelivered, [toolID("toolu_owed")], "settled by the last process and still owed")
 
         let saved = try journal.load()
         let byID = Dictionary(uniqueKeysWithValues: saved.map { ($0.id.rawValue, $0) })

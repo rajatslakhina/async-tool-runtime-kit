@@ -33,7 +33,7 @@ jobs:
   mutation:
     name: Mutation check (every mutant must be killed)
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
       - name: Run mutation check

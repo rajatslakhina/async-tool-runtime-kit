@@ -108,7 +108,31 @@ run submit-capacity         $S/ToolRuntime.swift 'guard pending < configuration.
 run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .rejected(call.id, .unencodableInput) }' ''
 run approve-launches        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
         launchWorker(for: id)' 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }'
-run approve-journaled       $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }' 'records = proposed; persist()'
+run approve-journaled       $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
+        launchWorker(for: id)' 'records = proposed; persist()
+        launchWorker(for: id)'
+run deny-journaled          $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
+        _ = takeSequence()
+        reconcileDelivery(of: id)' 'records = proposed; persist()
+        _ = takeSequence()
+        reconcileDelivery(of: id)'
+run cancel-journaled        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
+        _ = takeSequence()
+        stopTasks(for: id)' 'records = proposed; persist()
+        _ = takeSequence()
+        stopTasks(for: id)'
+run end-session-journaled   $S/ToolRuntime.swift 'guard affected > 0, commitStrictly(proposed) else { return 0 }' 'records = proposed; persist()
+        guard affected > 0 else { return 0 }'
+run unsaved-not-offered     $S/ToolRuntime.swift 'guard !unsaved else { return [] }' ''
+run offered-current-only    $S/ToolRuntime.swift '$0.delivery == .pending && $0.cursor == cursor }' '$0.delivery == .pending }'
+run init-validates          $S/ToolRuntime.swift 'try Self.validate(loaded)' ''
+run deinit-ends-observers   $S/ToolRuntime.swift 'for continuation in observers.values { continuation.finish() }
+    }
+
+    // MARK: - Submitting' '}
+
+    // MARK: - Submitting'
+run cancel-echo-not-late    $S/ToolRuntime.swift 'wasCancelled = error is CancellationError && Task.isCancelled' 'wasCancelled = false'
 run input-capped            $S/ToolRuntime.swift 'encoded.count <= configuration.maxInputBytes else {' 'encoded.count >= 0 else {'
 
 # Workers, timeouts, cancellation (ToolRuntime.swift)
@@ -116,8 +140,8 @@ run start-journaled        $S/ToolRuntime.swift 'guard commitStrictly(proposed) 
             let message' 'records = proposed; persist()
         guard true else {
             let message'
-run granted-slot-released   $S/ToolRuntime.swift 'guard !Task.isCancelled, let attempt = await start() else {
-            await gate.release()' 'guard !Task.isCancelled, let attempt = await start() else {'
+run granted-slot-released   $S/ToolRuntime.swift 'guard let attempt = await start() else {
+            await gate.release()' 'guard let attempt = await start() else {'
 run late-result-published   $S/ToolRuntime.swift 'workers[id] = nil
             publish()' 'workers[id] = nil'
 run timeout-fires           $S/ToolRuntime.swift 'await self?.timeOut(id, attempt: attempt)' '_ = attempt'
@@ -154,8 +178,8 @@ run gate-limit              $S/ConcurrencyGate.swift 'if inUse < limit, waiters.
 run gate-fifo               $S/ConcurrencyGate.swift 'let next = waiters.removeFirst()' 'let next = waiters.removeLast()'
 run gate-no-negative        $S/ConcurrencyGate.swift 'guard inUse > 0 else { return }' ''
 run journal-newer-format    $S/ToolJournal.swift 'guard probe.formatVersion <= Self.formatVersion else {' 'guard true else {'
-run journal-duplicates      $S/ToolJournal.swift 'guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }' ''
-run journal-well-formed     $S/ToolJournal.swift 'guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }' ''
+run journal-duplicates      $S/ToolRuntime.swift 'guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }' ''
+run journal-well-formed     $S/ToolRuntime.swift 'guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }' ''
 run journal-no-backup       $S/ToolJournal.swift 'values.isExcludedFromBackup = true' 'values.isExcludedFromBackup = false'
 run id-length-cap           $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'true else { return nil }'
 run id-cap-counts-bytes     $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'rawValue.count <= Self.maxLength else { return nil }'

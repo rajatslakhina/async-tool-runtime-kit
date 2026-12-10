@@ -9,9 +9,10 @@ import Foundation
 /// 2. The tool runs in the background under its own concurrency limit and
 ///    timeout, after the user approves it if its policy asks. The journal records
 ///    that it started *before* `execute` is called.
-/// 3. When it settles, its one final result shows up in `pendingDeliveries()`
-///    while its conversation is current. Send it, then call `acknowledge(_:)`.
-///    Until you do, it is offered again, across relaunches, with the same payload.
+/// 3. When it settles, and the settlement is on disk, its one final result shows
+///    up in `pendingDeliveries()` while its conversation is current. Send it, then
+///    call `acknowledge(_:)`. Until you do, it is offered again, across
+///    relaunches, with the same payload.
 ///
 /// Guarantees (each has a test and a mutant in `scripts/mutation-check.sh`):
 /// - **One outcome per call.** The first outcome wins; a result that arrives
@@ -20,7 +21,10 @@ import Foundation
 ///   result, or is dropped only because its branch was abandoned or its session
 ///   ended. A call that was running when the process died settles as
 ///   `.interrupted` (or is rerun, if its tool says that is safe) when the runtime
-///   is next created. A call is never started unless its start is on disk.
+///   is next created. A call is never started unless its start is on disk, and
+///   no result is offered until it is on disk (while the journal cannot be
+///   written, nothing is offered), so a crash can never produce a second,
+///   different result for a call the model already has an answer to.
 /// - **No cross-conversation leaks.** A result is only *offered* (and can only
 ///   be acknowledged) while its own session and branch are current.
 /// - **Bounded.** At most `maxPendingJobs` calls are owed at once, inputs are
@@ -48,6 +52,8 @@ public actor ToolRuntime {
     private var nextObserverID: UInt64 = 0
     private var isShutDown = false
     private var resumed = false
+    /// The in-memory state has changes the journal does not have yet.
+    private var unsaved = false
 
     /// What the journal held when this runtime was created, after repair.
     public nonisolated let recovery: RecoveryReport
@@ -79,6 +85,7 @@ public actor ToolRuntime {
         self.cursor = cursor
 
         let loaded = try journal.load()
+        try Self.validate(loaded)
         var nextSequence: UInt64 = 0
         for record in loaded {
             nextSequence = max(nextSequence, Saturating.increment(record.submittedSequence))
@@ -100,6 +107,7 @@ public actor ToolRuntime {
         // they run. Stop them rather than let tools and 24-hour timers outlive it.
         for task in workers.values { task.cancel() }
         for task in timers.values { task.cancel() }
+        for continuation in observers.values { continuation.finish() }
     }
 
     // MARK: - Submitting
@@ -163,18 +171,28 @@ public actor ToolRuntime {
         launchWorker(for: id)
     }
 
+    /// Declines a call that is waiting for the user. Throws
+    /// `ToolRuntimeError.journalUnavailable` (and leaves the call waiting) if the
+    /// decision cannot be recorded, so the user is never asked twice.
     public func deny(_ id: ToolUseID) throws {
         let next = try transitioned(id, .settle(.denied, sequence: nextSequence))
+        var proposed = records
+        proposed[id] = next
+        guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
         _ = takeSequence()
-        records[id] = next
         reconcileDelivery(of: id)
     }
 
     /// Stops a call the user no longer wants. Its result is a cancellation notice.
+    /// Throws `ToolRuntimeError.journalUnavailable` (and changes nothing) if the
+    /// cancellation cannot be recorded: otherwise a queued call cancelled here
+    /// could be started by the next process after the model was told it would not.
     public func cancel(_ id: ToolUseID) throws {
         let next = try transitioned(id, .settle(.cancelled(.user), sequence: nextSequence))
+        var proposed = records
+        proposed[id] = next
+        guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
         _ = takeSequence()
-        records[id] = next
         stopTasks(for: id)
         reconcileDelivery(of: id)
     }
@@ -198,27 +216,33 @@ public actor ToolRuntime {
     }
 
     /// The chat was deleted or closed for good: cancel its unfinished calls and
-    /// drop its unsent results. Returns how many calls were affected.
+    /// drop its unsent results. Returns how many calls were affected. Returns 0
+    /// and changes nothing if the change cannot be recorded (see
+    /// `metrics.journalWriteFailures`); call it again later.
     @discardableResult
     public func endSession(_ sessionID: String) -> Int {
         guard !isShutDown else { return 0 }
-        var affected = 0
+        var proposed = records
+        var sequence = nextSequence
+        var stopped: [ToolUseID] = []
         for record in records.values.sorted(by: { $0.submittedSequence < $1.submittedSequence })
         where record.cursor.sessionID == sessionID && record.delivery == .pending {
             var current = record
             if current.phase != .settled,
-               case .success(let cancelled) = current.applying(.settle(.cancelled(.sessionEnded), sequence: nextSequence)) {
-                _ = takeSequence()
+               case .success(let cancelled) = current.applying(.settle(.cancelled(.sessionEnded), sequence: sequence)) {
+                sequence = Saturating.increment(sequence)
                 current = cancelled
-                stopTasks(for: record.id)
+                stopped.append(record.id)
             }
             if case .success(let dropped) = current.applying(.drop(.sessionEnded)) {
                 current = dropped
             }
-            records[record.id] = current
-            affected += 1
+            proposed[record.id] = current
         }
-        guard affected > 0 else { return 0 }
+        let affected = proposed.values.filter { $0.cursor.sessionID == sessionID && records[$0.id] != $0 }.count
+        guard affected > 0, commitStrictly(proposed) else { return 0 }
+        nextSequence = sequence
+        for id in stopped { stopTasks(for: id) }
         compact()
         persist()
         return affected
@@ -226,16 +250,27 @@ public actor ToolRuntime {
 
     public var currentCursor: ConversationCursor { cursor }
 
+    /// True while the last journal write failed, so memory is ahead of disk and
+    /// `pendingDeliveries()` offers nothing. Any later successful write clears it.
+    public var hasUnsavedChanges: Bool { unsaved }
+
     // MARK: - Delivery
 
     /// Final results owed to the current session and branch, oldest settlement
     /// first. The same call is offered again until it is acknowledged.
     ///
+    /// Nothing is offered while the journal is behind memory: this first retries
+    /// the save, and returns an empty list if it still fails. A result is only
+    /// ever offered once its settlement is on disk, so recovery can never
+    /// replace it with a different one.
+    ///
     /// Delivery is a pull, so serialise sending with `advance(to:)`: if the
     /// cursor may have changed since you fetched a batch, compare
     /// `currentCursor` before sending it.
     public func pendingDeliveries() -> [OutgoingToolResult] {
-        records.values
+        if unsaved { persist() }
+        guard !unsaved else { return [] }
+        return records.values
             .filter { $0.phase == .settled && $0.delivery == .pending && $0.cursor == cursor }
             .sorted { ($0.settledSequence ?? 0, $0.submittedSequence) < ($1.settledSequence ?? 0, $1.submittedSequence) }
             .compactMap { record in
@@ -311,8 +346,8 @@ public actor ToolRuntime {
               let gate = gates[record.toolName] else { return }
         let input = record.input
         let start: @Sendable () async -> Int? = { [weak self] in await self?.markRunning(id) }
-        let finish: @Sendable (Int, ToolOutcome) async -> Void = { [weak self] attempt, outcome in
-            await self?.finish(id, attempt: attempt, outcome: outcome)
+        let finish: @Sendable (Int, ToolOutcome, Bool) async -> Void = { [weak self] attempt, outcome, wasCancelled in
+            await self?.finish(id, attempt: attempt, outcome: outcome, wasCancelled: wasCancelled)
         }
         workers[id] = Task {
             await ToolRuntime.runAttempt(gate: gate, executor: executor, input: input, start: start, finish: finish)
@@ -323,40 +358,50 @@ public actor ToolRuntime {
     /// closure-driven so the slot accounting is testable on its own.
     ///
     /// The slot is released exactly once on every path: when the attempt never
-    /// starts (cancelled while granted, or `start` refuses), and otherwise only
+    /// starts (`start` refuses, for example because the call was cancelled while
+    /// it waited and the slot was granted at the same moment), and otherwise only
     /// after `execute` has really returned, even if the call already timed out.
     /// The slot tracks work, not bookkeeping.
+    ///
+    /// `finish` gets `wasCancelled: true` when the tool threw `CancellationError`
+    /// because this attempt was cancelled (a timeout, `cancel`, an abandoned
+    /// branch): that is the tool obeying, not a late result.
     static func runAttempt(
         gate: ConcurrencyGate,
         executor: any ToolExecutor,
         input: JSONValue,
         start: @Sendable () async -> Int?,
-        finish: @Sendable (Int, ToolOutcome) async -> Void
+        finish: @Sendable (Int, ToolOutcome, Bool) async -> Void
     ) async {
         do {
             try await gate.acquire()
         } catch {
             return  // Cancelled while waiting: whoever cancelled already settled the call.
         }
-        guard !Task.isCancelled, let attempt = await start() else {
+        guard let attempt = await start() else {
             await gate.release()
             return
         }
         let result: ToolOutcome
+        var wasCancelled = false
         do {
             result = .succeeded(try await executor.execute(input))
         } catch {
+            wasCancelled = error is CancellationError && Task.isCancelled
             result = Self.outcome(for: error)
         }
         await gate.release()
-        await finish(attempt, result)
+        await finish(attempt, result, wasCancelled)
     }
 
     /// queued → running, recorded on disk before `execute` runs, and arms the
     /// timeout. Returns the attempt number, or nil if the attempt must not start:
     /// the call settled while it waited for a slot, or its start could not be
     /// recorded (then it settles as failed, because a start the next process does
-    /// not know about could make a tool that must not rerun run twice).
+    /// not know about could make a tool that must not rerun run twice). That
+    /// failure is only offered once it is on disk; if the process dies first, the
+    /// call is still `queued` on disk, the model was never told anything, and the
+    /// next process starts it.
     private func markRunning(_ id: ToolUseID) -> Int? {
         guard !isShutDown, let record = records[id],
               case .success(let next) = record.applying(.start),
@@ -387,11 +432,17 @@ public actor ToolRuntime {
         return attempt
     }
 
-    private func finish(_ id: ToolUseID, attempt: Int, outcome: ToolOutcome) {
+    private func finish(_ id: ToolUseID, attempt: Int, outcome: ToolOutcome, wasCancelled: Bool) {
         guard !isShutDown, let record = records[id] else { return }
         guard record.phase == .running, record.attempt == attempt,
               case .success(let next) = record.applying(.settle(outcome, sequence: nextSequence)) else {
-            metrics.lateResultsDiscarded = Self.bump(metrics.lateResultsDiscarded)
+            // The call already settled. A tool that stopped because it was told to
+            // is expected; anything else is a real late result, discarded.
+            if wasCancelled {
+                metrics.cancelledAttemptsReturned = Self.bump(metrics.cancelledAttemptsReturned)
+            } else {
+                metrics.lateResultsDiscarded = Self.bump(metrics.lateResultsDiscarded)
+            }
             workers[id] = nil
             publish()
             return
@@ -441,6 +492,7 @@ public actor ToolRuntime {
             return false
         }
         records = proposed
+        unsaved = false
         publish()
         return true
     }
@@ -477,14 +529,18 @@ public actor ToolRuntime {
         metrics.recordsCompacted = Self.bump(metrics.recordsCompacted, by: excess)
     }
 
-    /// Best-effort save for changes that are safe to lose in a crash (a lost
-    /// settlement is repaired by recovery as `.interrupted`; a lost acknowledgement
-    /// means the result is offered once more).
+    /// Best-effort save for changes that are safe to lose in a crash, because
+    /// nothing acts on them until they are on disk: a settlement is not offered
+    /// while `unsaved` (lost, it comes back as `.interrupted` and the model was
+    /// never told otherwise); a lost acknowledgement means the same result is
+    /// offered once more.
     private func persist() {
         guard !isShutDown else { return }
         do {
             try journal.save(Array(records.values))
+            unsaved = false
         } catch {
+            unsaved = true
             metrics.journalWriteFailures = Self.bump(metrics.journalWriteFailures)
         }
         publish()
@@ -519,6 +575,16 @@ public actor ToolRuntime {
     /// Another session is not abandoned; its results wait for it.
     static func isAbandoned(_ recordCursor: ConversationCursor, current: ConversationCursor) -> Bool {
         recordCursor.sessionID == current.sessionID && recordCursor.branchID != current.branchID
+    }
+
+    /// Every journal, not only `FileToolJournal`, must hand back records the
+    /// lifecycle could have produced: one per id, and well formed.
+    static func validate(_ records: [ToolJobRecord]) throws {
+        var seen = Set<ToolUseID>()
+        for record in records {
+            guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }
+            guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }
+        }
     }
 
     static func bump(_ value: Int, by amount: Int = 1) -> Int {
@@ -609,10 +675,11 @@ public actor ToolRuntime {
             records[record.id] = repaired
         }
         let reconciled = reconcile(records, cursor: cursor, cancelAbandoned: cancelAbandoned, nextSequence: sequence)
-        // Report what is still owed after reconciliation, not before.
-        for id in loaded.map(\.id) {
-            guard let record = reconciled.records[id] else { continue }
-            if record.phase == .settled, record.delivery == .pending { report.undelivered.append(id) }
+        // Settled by the last process and still owed after reconciliation. Calls
+        // this recovery settled itself are listed under interrupted / unknownTool.
+        for loadedRecord in loaded where loadedRecord.phase == .settled {
+            guard let record = reconciled.records[loadedRecord.id] else { continue }
+            if record.delivery == .pending { report.undelivered.append(loadedRecord.id) }
         }
         report.awaitingApproval.removeAll { reconciled.records[$0]?.phase != .awaitingApproval }
         report.requeued.removeAll { reconciled.records[$0]?.phase != .queued }

@@ -184,6 +184,10 @@ final class RuntimeTests: XCTestCase {
         await eventually { tool.inFlight == 0 }
         let outcome = await runtime.outcome(of: "toolu_1")
         XCTAssertEqual(outcome, .timedOut(afterMilliseconds: 1_000))
+        // The tool obeying the cancellation is not a late result.
+        await eventually { await runtime.metrics.cancelledAttemptsReturned == 1 }
+        let late = await runtime.metrics.lateResultsDiscarded
+        XCTAssertEqual(late, 0)
     }
 
     func testCompletionCancelsTheTimer() async throws {
@@ -450,8 +454,12 @@ final class RuntimeTests: XCTestCase {
         scan.completeNext(with: .success(ToolOutput("ok")))
         await eventually { await runtime.metrics.journalWriteFailures > 0 }
         XCTAssertNotEqual(journal.records.first?.phase, .settled, "the failed write left the old state on disk")
+        let offeredWhileUnsaved = await runtime.pendingDeliveries()
+        XCTAssertTrue(offeredWhileUnsaved.isEmpty, "a settlement that is not on disk is not offered")
         journal.setFailing(false)
-        let pending = await runtime.pendingDeliveries()
+        let pending = await runtime.pendingDeliveries()  // retries the save first
+        XCTAssertEqual(pending.map(\.content), ["ok"])
+        XCTAssertEqual(journal.records.first?.phase, .settled)
         await runtime.acknowledge(pending.map(\.id))
         XCTAssertEqual(journal.records.first?.delivery, .delivered, "one good write stores the full set")
     }

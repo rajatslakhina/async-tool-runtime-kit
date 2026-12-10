@@ -41,7 +41,8 @@ public enum ToolOutcome: Hashable, Sendable, Codable {
         case .denied:
             return "The user declined to run this tool."
         case .timedOut(let milliseconds):
-            return "The tool did not finish within \(milliseconds) ms and was stopped."
+            return "The tool did not finish within \(milliseconds) ms. It was asked to stop; "
+                + "if it changes anything, it may still do so."
         case .cancelled(.user):
             return "The user cancelled this tool call."
         case .cancelled(.branchAbandoned), .cancelled(.sessionEnded):

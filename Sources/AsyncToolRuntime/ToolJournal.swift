@@ -109,11 +109,7 @@ public struct FileToolJournal: ToolJournal {
             throw JournalError.unsupportedFormat(found: probe.formatVersion, supported: Self.formatVersion)
         }
         let records = try decoder.decode(FileContents.self, from: data).records
-        var seen = Set<ToolUseID>()
-        for record in records {
-            guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }
-            guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }
-        }
+        try ToolRuntime.validate(records)
         return records
     }
 
@@ -127,11 +123,13 @@ public struct FileToolJournal: ToolJournal {
         try data.write(to: url, options: protection.union(.atomic))
         if excludeFromBackup {
             // Set after every save: the atomic rename replaces the file, and with it
-            // the attribute.
+            // the attribute. Not fatal: the new contents are already on disk, and
+            // reporting this save as failed would make the runtime undo a change
+            // the next process will see.
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             var target = url
-            try target.setResourceValues(values)
+            try? target.setResourceValues(values)
         }
     }
 }

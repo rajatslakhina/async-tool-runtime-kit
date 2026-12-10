@@ -67,7 +67,7 @@ final class ConcurrencyGateTests: XCTestCase {
         XCTAssertEqual(inUse, 0, "no slot leaked to the cancelled waiter")
     }
 
-    func testAlreadyCancelledTaskThrowsBeforeTakingASlot() async {
+    func testAlreadyCancelledTaskThrowsBeforeTakingASlot() async throws {
         let gate = ConcurrencyGate(limit: 1)
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
@@ -76,7 +76,7 @@ final class ConcurrencyGateTests: XCTestCase {
         do {
             try await task.value
             XCTFail("expected CancellationError")
-        } catch {}
+        } catch is CancellationError {}
         let inUse = await gate.inUse
         XCTAssertEqual(inUse, 0)
     }

@@ -29,18 +29,31 @@ final class DurabilityTests: XCTestCase {
         let outcome = await runtime.outcome(of: "toolu_B")
         guard case .failed(let message)? = outcome else { return XCTFail("expected a failure result, got \(String(describing: outcome))") }
         XCTAssertTrue(message.contains("could not record"))
+        // Neither A's result nor B's failure is on disk, so neither is offered:
+        // the model must not hear an answer a crash could contradict.
+        let offeredWhileUnsaved = await runtime.pendingDeliveries()
+        let unsaved = await runtime.hasUnsavedChanges
+        XCTAssertTrue(offeredWhileUnsaved.isEmpty)
+        XCTAssertTrue(unsaved)
 
-        // The process dies. On disk, B is still `queued`: it never started, so
-        // the next process may start it without running the tool twice.
+        // The process dies. On disk, A is `running` and B is still `queued`.
+        var trace = DeliveryTrace()
+        trace.batches.append((offeredWhileUnsaved, []))
         await runtime.shutdown()
         XCTAssertEqual(journal.records.first { $0.id.rawValue == "toolu_B" }?.phase, .queued)
         journal.setFailing(false)
         let next = try makeRuntime([share], journal: journal)
+        XCTAssertEqual(next.recovery.interrupted, [toolID("toolu_A")])
         XCTAssertEqual(next.recovery.notYetStarted, [toolID("toolu_B")])
         await next.resumeRecoveredWork()
         await eventually { share.inFlight == 1 }
         XCTAssertEqual(share.callCount, 2, "B runs exactly once in total")
-        share.completeAll()
+        share.completeNext(with: .success(ToolOutput("B done")))
+        await eventually { await next.pendingDeliveries().count == 2 }
+        let offered = await next.pendingDeliveries()
+        trace.batches.append((offered, Set(offered.map(\.id))))
+        XCTAssertEqual(offered.map(\.outcome), [.interrupted, .succeeded(ToolOutput("B done"))])
+        XCTAssertEqual(deliveryViolations(trace), [], "one payload per call across the crash")
     }
 
     func testApprovalThatCannotBeRecordedIsRefusedAndTheToolDoesNotRun() async throws {
@@ -73,7 +86,7 @@ final class DurabilityTests: XCTestCase {
         let finished = Flag()
         await ToolRuntime.runAttempt(
             gate: gate, executor: tool, input: .null,
-            start: { nil }, finish: { _, _ in await finished.set() })
+            start: { nil }, finish: { _, _, _ in await finished.set() })
         let inUse = await gate.inUse
         let finishCalled = await finished.value
         XCTAssertEqual(inUse, 0, "a slot granted to an attempt that never starts is given back")
@@ -88,9 +101,11 @@ final class DurabilityTests: XCTestCase {
         let task = Task {
             await ToolRuntime.runAttempt(
                 gate: gate, executor: tool, input: .null, start: { 1 },
-                finish: { attempt, outcome in
+                finish: { attempt, outcome, wasCancelled in
                     let inUse = await gate.inUse
-                    if attempt == 1, outcome == .succeeded(ToolOutput("ok")), inUse == 0 { await observedInUse.set() }
+                    if attempt == 1, outcome == .succeeded(ToolOutput("ok")), !wasCancelled, inUse == 0 {
+                        await observedInUse.set()
+                    }
                 })
         }
         await eventually { tool.inFlight == 1 }
@@ -198,7 +213,82 @@ final class DurabilityTests: XCTestCase {
         let delivered = ToolJobRecord(id: toolID("toolu_2"), toolName: "t", input: .null, cursor: mainCursor,
                                       phase: .running, delivery: .delivered, submittedSequence: 0)
         try FileToolJournal(url: url).save([delivered])
-        XCTAssertThrowsError(try FileToolJournal(url: url).load())
+        XCTAssertThrowsError(try FileToolJournal(url: url).load()) { error in
+            XCTAssertEqual(error as? JournalError, .invalidRecord(toolID("toolu_2")))
+        }
+        // Any journal, not only the file one: the runtime refuses to start on it.
+        XCTAssertThrowsError(try ToolRuntime(executors: [], journal: InMemoryToolJournal(records: [broken]), cursor: mainCursor)) { error in
+            XCTAssertEqual(error as? JournalError, .invalidRecord(toolID("toolu_1")))
+        }
+    }
+
+    // MARK: Decisions are recorded before they take effect
+
+    func testCancelThatCannotBeRecordedChangesNothing() async throws {
+        let journal = FlakyJournal()
+        let share = ScriptedExecutor(name: "share", policy: ToolPolicy(maxConcurrent: 1, approval: .alwaysAllow))
+        let runtime = try makeRuntime([share], journal: journal)
+        _ = await runtime.submit(call("toolu_A", "share"), cursor: mainCursor)
+        await eventually { share.inFlight == 1 }
+        _ = await runtime.submit(call("toolu_B", "share"), cursor: mainCursor)  // queued
+        journal.setFailing(true)
+        do {
+            try await runtime.cancel(toolID("toolu_B"))
+            XCTFail("an unrecorded cancellation must be refused")
+        } catch ToolRuntimeError.journalUnavailable {}
+        let phase = await runtime.phase(of: "toolu_B")
+        XCTAssertEqual(phase, .queued, "the model was not told it was cancelled, so it still runs")
+        journal.setFailing(false)
+        share.completeAll()
+        await eventually { share.inFlight == 1 }
+        share.completeAll()
+    }
+
+    func testDenyThatCannotBeRecordedChangesNothing() async throws {
+        let journal = FlakyJournal()
+        let share = ScriptedExecutor(name: "share", policy: ToolPolicy(approval: .alwaysAsk))
+        let runtime = try makeRuntime([share], journal: journal)
+        _ = await runtime.submit(call("toolu_1", "share"), cursor: mainCursor)
+        journal.setFailing(true)
+        do {
+            try await runtime.deny(toolID("toolu_1"))
+            XCTFail("an unrecorded denial must be refused")
+        } catch ToolRuntimeError.journalUnavailable {}
+        let phase = await runtime.phase(of: "toolu_1")
+        let offered = await runtime.pendingDeliveries()
+        XCTAssertEqual(phase, .awaitingApproval)
+        XCTAssertTrue(offered.isEmpty)
+    }
+
+    func testEndSessionThatCannotBeRecordedChangesNothing() async throws {
+        let journal = FlakyJournal()
+        let scan = ScriptedExecutor(name: "scan", ignoresCancellation: false)
+        let runtime = try makeRuntime([scan], journal: journal)
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        journal.setFailing(true)
+        let affected = await runtime.endSession("s1")
+        XCTAssertEqual(affected, 0)
+        let phase = await runtime.phase(of: "toolu_1")
+        XCTAssertEqual(phase, .running)
+        XCTAssertEqual(scan.inFlight, 1, "the tool was not stopped either")
+        journal.setFailing(false)
+        let retried = await runtime.endSession("s1")
+        XCTAssertEqual(retried, 1)
+        await eventually { scan.inFlight == 0 }
+    }
+
+    func testReleasingTheRuntimeEndsObserverStreams() async throws {
+        let ended = Flag()
+        var runtime: ToolRuntime? = try makeRuntime([ScriptedExecutor(name: "t")])
+        guard let stream = await runtime?.observe() else { return XCTFail("no stream") }
+        let watcher = Task {
+            for await _ in stream {}
+            await ended.set()
+        }
+        runtime = nil
+        await eventually("the stream did not end when the runtime was released") { await ended.value }
+        watcher.cancel()
     }
 
     func testFileJournalIsExcludedFromBackupByDefault() throws {
