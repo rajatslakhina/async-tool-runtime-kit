@@ -123,7 +123,7 @@ Approval is state, not a callback: a call whose policy asks for approval sits in
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.4.0")
+.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.4.1")
 ```
 
 ## Design decisions and what I rejected

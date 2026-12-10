@@ -161,8 +161,10 @@ final class RuntimeTests: XCTestCase {
         let geocode = ScriptedExecutor(name: "geocode", policy: ToolPolicy(maxConcurrent: 1, timeout: .seconds(1)))
         let runtime = try makeRuntime([geocode], clock: clock)
         _ = await runtime.submit(call("toolu_1", "geocode"), cursor: mainCursor)
-        _ = await runtime.submit(call("toolu_2", "geocode"), cursor: mainCursor)
         await eventually { geocode.inFlight == 1 && clock.sleeperCount == 1 }
+        // Submitted only once the first call holds the slot: two workers racing
+        // for one slot may start in either order.
+        _ = await runtime.submit(call("toolu_2", "geocode"), cursor: mainCursor)
         clock.advance(by: .seconds(1))
         await eventually { await runtime.phase(of: "toolu_1") == .settled }
         try await Task.sleep(for: .milliseconds(30))
@@ -278,8 +280,12 @@ final class RuntimeTests: XCTestCase {
         let scan = ScriptedExecutor(name: "scan", policy: ToolPolicy(maxConcurrent: 1))
         let runtime = try makeRuntime([scan])
         _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
-        _ = await runtime.submit(call("toolu_2", "scan"), cursor: mainCursor)
         await eventually { scan.inFlight == 1 }
+        // Submitted only once the first call holds the slot, so toolu_2 is
+        // certainly the queued one.
+        _ = await runtime.submit(call("toolu_2", "scan"), cursor: mainCursor)
+        let queued = await runtime.phase(of: "toolu_2")
+        XCTAssertEqual(queued, .queued)
         try await runtime.cancel(toolID("toolu_2"))
         scan.completeAll()
         await eventually { await runtime.pendingDeliveries().count == 2 }
