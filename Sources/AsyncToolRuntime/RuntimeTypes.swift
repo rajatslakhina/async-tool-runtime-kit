@@ -1,0 +1,125 @@
+import Foundation
+
+/// Limits for the whole runtime. Out-of-range values are clamped.
+public struct RuntimeConfiguration: Sendable {
+    /// Calls not yet handed off (unsettled, or settled and undelivered) that the
+    /// runtime will hold. A call beyond this is rejected at once with an error
+    /// result: backpressure the model can see, instead of unbounded memory.
+    public let maxPendingJobs: Int
+    /// Delivered or dropped records kept so a late duplicate `tool_use_id` is
+    /// still recognised. The oldest are removed first.
+    public let maxRetainedHandedOffJobs: Int
+    /// Cancel unfinished calls when their branch or session goes away (saves
+    /// battery and data). When false they run on and their results are dropped.
+    public let cancelAbandonedWork: Bool
+
+    public init(maxPendingJobs: Int = 32, maxRetainedHandedOffJobs: Int = 256, cancelAbandonedWork: Bool = true) {
+        self.maxPendingJobs = max(1, maxPendingJobs)
+        self.maxRetainedHandedOffJobs = max(0, maxRetainedHandedOffJobs)
+        self.cancelAbandonedWork = cancelAbandonedWork
+    }
+}
+
+/// What `submit` decided. Send the model the `immediateReply` right away.
+public enum SubmitReply: Hashable, Sendable {
+    /// Journaled and started (or queued behind the tool's concurrency limit).
+    case accepted(ToolUseID)
+    /// Journaled; waits for `approve` or `deny`.
+    case awaitingApproval(ToolUseID)
+    /// This `tool_use_id` is already known with the same input; nothing new was
+    /// started. The original immediate reply stands, and the final result (if
+    /// any is still owed) comes through `pendingDeliveries()`.
+    case duplicate(ToolUseID, phase: JobPhase)
+    /// Not journaled and not started.
+    case rejected(ToolUseID, RejectReason)
+
+    /// What to put in the `tool_result` you send now, or nil to send nothing new.
+    public var immediateReply: ImmediateReply? {
+        switch self {
+        case .accepted, .awaitingApproval: return .running
+        case .duplicate: return nil
+        case .rejected(_, let reason): return .error(reason.modelFacingText)
+        }
+    }
+}
+
+/// The two shapes of an immediate `tool_result`.
+public enum ImmediateReply: Hashable, Sendable {
+    /// The async-tools "running" placeholder: the real result follows later.
+    case running
+    /// A final error result, sent now with `is_error: true`.
+    case error(String)
+}
+
+public enum RejectReason: String, Hashable, Sendable {
+    case unknownTool
+    /// Same `tool_use_id`, different input: not a retry, so nothing is reused.
+    case conflictingDuplicate
+    case overCapacity
+    /// The journal could not record the call, so the runtime will not promise a result.
+    case journalUnavailable
+    /// The input holds NaN or infinity, which JSON cannot store.
+    case unencodableInput
+    /// The call belongs to a branch or session that is no longer current.
+    case notCurrentConversation
+    case shutDown
+
+    public var modelFacingText: String {
+        switch self {
+        case .unknownTool: return "This app has no tool with that name."
+        case .conflictingDuplicate: return "This tool_use id was already used with different input."
+        case .overCapacity: return "Too many tool calls are already in progress on this device. Try again later."
+        case .journalUnavailable: return "The app could not record this tool call, so it was not started."
+        case .unencodableInput: return "The tool input contains a number that is not finite."
+        case .notCurrentConversation: return "This tool call belongs to an earlier version of the conversation."
+        case .shutDown: return "The tool runtime has stopped."
+        }
+    }
+}
+
+/// A final result ready to send as a `tool_result`.
+public struct OutgoingToolResult: Hashable, Sendable, Identifiable {
+    public let id: ToolUseID
+    public let toolName: String
+    public let outcome: ToolOutcome
+    /// The `content` field.
+    public var content: String { outcome.modelFacingText }
+    /// The `is_error` field.
+    public var isError: Bool { outcome.isError }
+}
+
+/// What `ToolRuntime.init` found in the journal and repaired.
+public struct RecoveryReport: Hashable, Sendable {
+    /// Were running when the process died; now settled as `.interrupted`.
+    public internal(set) var interrupted: [ToolUseID] = []
+    /// Were running, and their tool allows a rerun; back in the queue.
+    public internal(set) var requeued: [ToolUseID] = []
+    /// Still waiting for the user.
+    public internal(set) var awaitingApproval: [ToolUseID] = []
+    /// Their tool is no longer registered; settled as failed.
+    public internal(set) var unknownTool: [ToolUseID] = []
+    /// Settled before the process died and still owed to the model.
+    public internal(set) var undelivered: [ToolUseID] = []
+
+    public init() {}
+}
+
+public enum ToolRuntimeError: Error, Equatable, Sendable {
+    case unknownJob(ToolUseID)
+    case refused(ToolUseID, TransitionError)
+    case shutDown
+}
+
+/// Counters for observability and tests.
+public struct RuntimeMetrics: Hashable, Sendable {
+    /// Results that arrived after the call had already settled (timed out, or
+    /// cancelled) and were discarded. The first outcome always wins.
+    public internal(set) var lateResultsDiscarded = 0
+    /// Journal writes that threw after the call was accepted. The in-memory state
+    /// is kept, and the next successful write stores the full set again.
+    public internal(set) var journalWriteFailures = 0
+    /// Records removed by the retention limit.
+    public internal(set) var recordsCompacted = 0
+
+    public init() {}
+}

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    name: Build and test (macOS)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+      - name: Build (warnings are errors)
+        run: swift build -Xswiftc -warnings-as-errors
+      - name: Test (warnings are errors)
+        run: swift test -Xswiftc -warnings-as-errors
+      - name: Test under Thread Sanitizer
+        run: swift test --sanitize=thread
+
+  ios:
+    name: Build for iOS Simulator
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: xcodebuild -scheme AsyncToolRuntime -destination 'generic/platform=iOS Simulator' build
+
+  mutation:
+    name: Mutation check (every mutant must be killed)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run mutation check
+        run: bash scripts/mutation-check.sh
