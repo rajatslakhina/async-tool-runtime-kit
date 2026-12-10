@@ -210,6 +210,8 @@ run journal-well-formed     $S/ToolRuntime.swift 'guard record.isWellFormed else
 run journal-no-backup       $S/ToolJournal.swift 'values.isExcludedFromBackup = true' 'values.isExcludedFromBackup = false'
 run id-length-cap           $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'true else { return nil }'
 run id-cap-counts-bytes     $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'rawValue.count <= Self.maxLength else { return nil }'
+run no-offers-after-shutdown $S/ToolRuntime.swift '        guard !isShutDown else { return [] }
+        guard expected == cursor else { return [] }' '        guard expected == cursor else { return [] }'
 
 echo "survivors: $SURVIVORS"
 exit $SURVIVORS

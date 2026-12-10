@@ -325,8 +325,11 @@ public actor ToolRuntime {
 
     /// `pendingDeliveries()`, but empty unless `expected` is still the current
     /// cursor: the check and the fetch happen in one step on the actor, so a
-    /// batch can never belong to a branch the app has already left.
+    /// batch can never belong to a branch the app has already left. Empty after
+    /// `shutdown()`: a stopped runtime can no longer record an acknowledgement,
+    /// so the next runtime on this journal delivers those results instead.
     public func pendingDeliveries(for expected: ConversationCursor) -> [OutgoingToolResult] {
+        guard !isShutDown else { return [] }
         guard expected == cursor else { return [] }
         if unsaved { retrySave() }
         guard !unsaved else { return [] }

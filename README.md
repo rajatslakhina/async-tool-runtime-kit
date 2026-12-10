@@ -63,7 +63,7 @@ Each of these is a decision a team lead has to make once, for every agent featur
 | **Bounded.** At most `maxPendingJobs` calls are owed at once (more are rejected with a visible error: backpressure the model can read), inputs over `maxInputBytes` are rejected, and at most `maxRetainedHandedOffJobs` finished records are kept. | Checked in `submit`; oldest-first compaction. | `testPendingLimitAppliesBackpressure`, `testInputLargerThanTheCapIsRejected`, `testHandedOffRecordsAreCompactedOldestFirst` |
 | **Internal errors stay internal.** Only errors adopting `ModelVisibleError` reach the model; anything else becomes a generic message. | `ToolRuntime.outcome(for:)` | `testOnlyModelVisibleErrorsReachTheModel` |
 
-Every row above also has at least one mutant in `scripts/mutation-check.sh`: the script deletes or weakens the guard, rebuilds, and requires a test to fail. CI runs it on every push.
+Every row above also has at least one mutant in `scripts/mutation-check.sh`: the script deletes or weakens the guard, rebuilds, and requires a test to fail. CI runs it on every push to main and every pull request.
 
 ## Using it
 
@@ -123,7 +123,7 @@ Approval is state, not a callback: a call whose policy asks for approval sits in
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.4.1")
+.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.4.2")
 ```
 
 ## Design decisions and what I rejected
@@ -167,7 +167,7 @@ Add it with Swift Package Manager:
 - **One runtime per journal file.** There is no file lock. Do not open the same file from two runtimes or from an app extension.
 - **An unreadable journal stops the runtime.** If `init` throws a `JournalError` (a corrupt file, or one from a newer version of this package), move the file aside rather than deleting it silently, and start a fresh runtime; calls recorded in it are not answered.
 - **While the journal cannot be written, results wait.** `hasUnsavedChanges` tells you when; `pendingDeliveries()` retries the write each time you call it (a failed retry does not wake observers, so delivering on every `observe()` snapshot does not spin).
-- **Call `shutdown()` before replacing a runtime.** Releasing a runtime cancels its work, but `shutdown()` is what guarantees nothing more is written. Unlike a real process kill, a tool that ignores cancellation keeps running after `shutdown()`; a new runtime on the same journal may report it interrupted, or rerun it alongside the old attempt.
+- **Call `shutdown()` before replacing a runtime.** Releasing a runtime cancels its work, but `shutdown()` is what guarantees nothing more is written, and it stops offering results: any not yet acknowledged are offered by the next runtime on the journal. Unlike a real process kill, a tool that ignores cancellation keeps running after `shutdown()`; a new runtime on the same journal may report it interrupted, or rerun it alongside the old attempt.
 
 ### Bounds and trade-offs
 

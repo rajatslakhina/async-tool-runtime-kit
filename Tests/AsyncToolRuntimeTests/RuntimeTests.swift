@@ -503,6 +503,21 @@ final class RuntimeTests: XCTestCase {
         while await iterator.next() != nil {}
     }
 
+    func testNothingIsOfferedAfterShutdown() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan])
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        scan.completeAll()
+        await eventually { await runtime.phase(of: "toolu_1") == .settled }
+        await runtime.shutdown()
+        // It could be sent but never acknowledged, so the next runtime would send it again.
+        let offered = await runtime.pendingDeliveries()
+        XCTAssertTrue(offered.isEmpty, "a stopped runtime offers nothing")
+        let acknowledged = await runtime.acknowledge([toolID("toolu_1")])
+        XCTAssertEqual(acknowledged, 0)
+    }
+
     func testShutdownStopsWritesAndRejectsWork() async throws {
         let journal = FlakyJournal()
         let scan = ScriptedExecutor(name: "scan")
