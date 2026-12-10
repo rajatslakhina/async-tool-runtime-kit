@@ -3,8 +3,9 @@ import Foundation
 /// The `id` of a `tool_use` block (for example `toolu_01A…`). Every journal
 /// record, every delivery and every acknowledgement is keyed by it.
 public struct ToolUseID: Hashable, Sendable, Codable, Comparable, CustomStringConvertible {
-    /// Longest identifier accepted. Real ids are ~30 characters; the cap keeps a
-    /// malformed or hostile response from inflating the journal.
+    /// Longest identifier accepted, in UTF-8 bytes. Real ids are ~30 ASCII
+    /// characters; the cap keeps a malformed or hostile response from inflating
+    /// the journal.
     public static let maxLength = 256
 
     public let rawValue: String
@@ -12,7 +13,7 @@ public struct ToolUseID: Hashable, Sendable, Codable, Comparable, CustomStringCo
     /// Returns nil for an empty, all-whitespace or over-long identifier.
     public init?(_ rawValue: String) {
         guard !rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              rawValue.count <= Self.maxLength else { return nil }
+              rawValue.utf8.count <= Self.maxLength else { return nil }
         self.rawValue = rawValue
     }
 

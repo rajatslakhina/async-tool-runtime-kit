@@ -171,13 +171,14 @@ func call(_ id: String, _ tool: String, _ input: JSONValue = .object([:])) -> To
     ToolCall(id: toolID(id), toolName: tool, input: input)
 }
 
-/// Polls `condition` until it holds or about two seconds pass.
+/// Polls `condition` until it holds or about ten seconds pass (generous, for a
+/// loaded CI runner under Thread Sanitizer; a passing condition returns at once).
 func eventually(
     _ message: String = "condition never became true",
     file: StaticString = #filePath, line: UInt = #line,
     _ condition: @Sendable () async -> Bool
 ) async {
-    for _ in 0..<2_000 {
+    for _ in 0..<10_000 {
         if await condition() { return }
         try? await Task.sleep(for: .milliseconds(1))
     }

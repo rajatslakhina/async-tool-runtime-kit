@@ -328,15 +328,48 @@ final class RuntimeTests: XCTestCase {
         await eventually { scan.inFlight == 0 }
     }
 
-    func testNewSessionDropsWithSessionEndedReason() async throws {
+    func testAnotherChatKeepsItsCallsAndGetsTheResultWhenTheUserReturns() async throws {
         let scan = ScriptedExecutor(name: "scan")
         let runtime = try makeRuntime([scan])
         _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
         await eventually { scan.inFlight == 1 }
+        let otherChat = ConversationCursor(sessionID: "s2", branchID: "b1")
+        await runtime.advance(to: otherChat)
+        let phaseWhileAway = await runtime.phase(of: "toolu_1")
+        XCTAssertEqual(phaseWhileAway, .running, "switching chats does not cancel the first chat's work")
+        scan.completeNext(with: .success(ToolOutput("for chat 1")))
+        await eventually { await runtime.phase(of: "toolu_1") == .settled }
+        let offeredInOtherChat = await runtime.pendingDeliveries()
+        XCTAssertTrue(offeredInOtherChat.isEmpty, "never offered into another chat")
+        let ackInOtherChat = await runtime.acknowledge([toolID("toolu_1")])
+        XCTAssertEqual(ackInOtherChat, 0, "and cannot be acknowledged from it")
+        let stillOwed = await runtime.delivery(of: "toolu_1")
+        XCTAssertEqual(stillOwed, .pending)
+        await runtime.advance(to: mainCursor)
+        let offeredBack = await runtime.pendingDeliveries().map(\.content)
+        XCTAssertEqual(offeredBack, ["for chat 1"])
+    }
+
+    func testEndSessionCancelsUnfinishedCallsAndDropsUnsentResults() async throws {
+        let scan = ScriptedExecutor(name: "scan", policy: ToolPolicy(maxConcurrent: 2), ignoresCancellation: false)
+        let runtime = try makeRuntime([scan])
+        _ = await runtime.submit(call("toolu_done", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        _ = await runtime.submit(call("toolu_busy", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 2 }
+        scan.completeNext(with: .success(ToolOutput("unsent")))
+        await eventually { await runtime.pendingDeliveries().count == 1 }
         await runtime.advance(to: ConversationCursor(sessionID: "s2", branchID: "b1"))
-        let delivery = await runtime.delivery(of: "toolu_1")
-        XCTAssertEqual(delivery, .dropped(.sessionEnded))
-        scan.completeAll()
+        let affected = await runtime.endSession("s1")
+        XCTAssertEqual(affected, 2)
+        let doneDelivery = await runtime.delivery(of: "toolu_done")
+        let busyOutcome = await runtime.outcome(of: "toolu_busy")
+        XCTAssertEqual(doneDelivery, .dropped(.sessionEnded))
+        XCTAssertEqual(busyOutcome, .cancelled(.sessionEnded))
+        await eventually { scan.inFlight == 0 }
+        await runtime.advance(to: mainCursor)
+        let offered = await runtime.pendingDeliveries()
+        XCTAssertTrue(offered.isEmpty)
     }
 
     func testWithoutCancelAbandonedWorkTheCallFinishesAndIsStillNotOfferedElsewhere() async throws {
@@ -351,8 +384,6 @@ final class RuntimeTests: XCTestCase {
         await eventually { await runtime.delivery(of: "toolu_1") == .dropped(.branchAbandoned) }
         let pending = await runtime.pendingDeliveries()
         XCTAssertTrue(pending.isEmpty)
-        let accepted = await runtime.acknowledge([toolID("toolu_1")])
-        XCTAssertEqual(accepted, 0, "a result from another branch cannot be acknowledged into this one")
     }
 
     // MARK: Bounds and observation

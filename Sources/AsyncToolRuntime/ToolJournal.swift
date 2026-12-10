@@ -4,12 +4,15 @@ import Foundation
 ///
 /// The runtime writes the whole record set after every change. That costs
 /// O(records) per write, which is fine at the sizes `RuntimeConfiguration`
-/// allows (a few hundred records), and it means one successful write repairs
-/// any earlier failed one: there is no log to replay and no partial state.
+/// allows (a few hundred records, inputs capped at `maxInputBytes`), and it
+/// means one successful write repairs any earlier failed one: there is no log
+/// to replay and no partial state.
 ///
 /// The runtime calls these methods synchronously from its actor, so a journal
 /// does not need its own locking against the runtime. `FileToolJournal` does
-/// blocking file I/O there on purpose: a few kilobytes, written atomically.
+/// blocking file I/O there on purpose: a small file, written atomically.
+/// A journal is not shared: use one `ToolRuntime` per journal per process, and
+/// do not open the same file from an app extension.
 public protocol ToolJournal: Sendable {
     func load() throws -> [ToolJobRecord]
     func save(_ records: [ToolJobRecord]) throws
@@ -21,6 +24,23 @@ public enum JournalError: Error, Equatable, Sendable {
     case unsupportedFormat(found: Int, supported: Int)
     /// Two records share a `tool_use_id`.
     case duplicateRecord(ToolUseID)
+    /// A record breaks the lifecycle's own rules (for example settled with no
+    /// outcome), so it could never be answered. Refusing it beats owing a result
+    /// forever.
+    case invalidRecord(ToolUseID)
+}
+
+extension ToolJobRecord {
+    /// The shape every record produced by `applying(_:)` has.
+    var isWellFormed: Bool {
+        guard attempt >= 0 else { return false }
+        switch phase {
+        case .settled:
+            return outcome != nil && settledSequence != nil
+        case .awaitingApproval, .queued, .running:
+            return outcome == nil && delivery == .pending
+        }
+    }
 }
 
 /// Keeps records in memory. For previews and tests; nothing survives the process.
@@ -37,24 +57,38 @@ public final class InMemoryToolJournal: ToolJournal, @unchecked Sendable {
 
 /// One JSON file, replaced atomically on every save.
 ///
-/// Atomic replacement (write to a temporary file, then rename) means a crash
-/// mid-write leaves the previous complete file, never a torn one.
+/// What it survives: atomic replacement (write a temporary file, then rename)
+/// means a process kill mid-write leaves the previous complete file, never a
+/// torn one. It does not `fsync`, so a power loss or kernel panic straight
+/// after a save can lose that save.
+///
+/// What it stores: tool inputs and outputs in plain JSON (for example a health
+/// summary a tool returned), for unfinished calls and for up to
+/// `maxRetainedHandedOffJobs` finished ones. By default the file is excluded
+/// from iCloud and device backups.
 ///
 /// The default protection class is "complete until first user authentication":
 /// a tool that finishes in the background while the screen is locked can still
-/// record its result. Pass `.completeFileProtection` if your tool inputs are
-/// sensitive enough that the journal must be unreadable whenever the device is
-/// locked; a save made while locked then fails, is counted in
-/// `RuntimeMetrics.journalWriteFailures`, and the next successful save writes the full set.
+/// record its result. With `.completeFileProtection` the file cannot be read or
+/// written while the device is locked, so while locked: `ToolRuntime.init`
+/// throws, `submit` rejects calls (`.journalUnavailable`), approvals throw,
+/// queued calls fail instead of starting, and other writes are counted in
+/// `RuntimeMetrics.journalWriteFailures` and repaired by the next successful save.
 public struct FileToolJournal: ToolJournal {
     public static let formatVersion = 1
 
     public let url: URL
     public let protection: Data.WritingOptions
+    public let excludeFromBackup: Bool
 
-    public init(url: URL, protection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication) {
+    public init(
+        url: URL,
+        protection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication,
+        excludeFromBackup: Bool = true
+    ) {
         self.url = url
         self.protection = protection
+        self.excludeFromBackup = excludeFromBackup
     }
 
     private struct FileContents: Codable {
@@ -76,8 +110,9 @@ public struct FileToolJournal: ToolJournal {
         }
         let records = try decoder.decode(FileContents.self, from: data).records
         var seen = Set<ToolUseID>()
-        for record in records where !seen.insert(record.id).inserted {
-            throw JournalError.duplicateRecord(record.id)
+        for record in records {
+            guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }
+            guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }
         }
         return records
     }
@@ -90,5 +125,13 @@ public struct FileToolJournal: ToolJournal {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: protection.union(.atomic))
+        if excludeFromBackup {
+            // Set after every save: the atomic rename replaces the file, and with it
+            // the attribute.
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var target = url
+            try target.setResourceValues(values)
+        }
     }
 }

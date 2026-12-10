@@ -2,7 +2,7 @@
 
 **Let the agent keep thinking while the phone does the slow work.**
 
-With Claude async tools (generally available in the Messages API since 9 Dec 2026), an app can answer a slow `tool_use` at once with a `tool_result` that says "running", let Claude carry on with the rest of the task, and send the real result later. On iOS the slow tools are local: a HealthKit export, an on-device model pass, a photo-library scan, a step that needs the user's approval. And on iOS the process can be suspended or killed at any moment.
+With Claude async tools ([reported generally available in the Messages API on 9 Dec 2026](https://dev.to/paullovelace/claude-async-tools-are-now-generally-available-and-explore-turns-artifacts-into-a-shared-library-2kk)), an app can answer a slow `tool_use` at once with a `tool_result` that says "running", let Claude carry on with the rest of the task, and send the real result later. On iOS the slow tools are local: a HealthKit export, an on-device model pass, a photo-library scan, a step that needs the user's approval. And on iOS the process can be suspended or killed at any moment.
 
 That turns a one-line API feature into a distributed-systems problem on a single phone. Once you have told the model "running", you owe it exactly one answer, for a call the OS may kill halfway through, in a conversation the user may edit before the answer is ready. AsyncToolRuntime is the Swift package that keeps that promise.
 
@@ -17,10 +17,11 @@ sequenceDiagram
     participant T as Tool
     C->>A: tool_use toolu_01 scan_photo_library
     A->>R: submit(call)
-    R->>J: save (before replying)
+    R->>J: save "queued" (before replying)
     R-->>A: .accepted
     A-->>C: tool_result "running"
     Note over C: keeps working on the rest of the task
+    R->>J: save "running" (before execute)
     R->>T: execute (own concurrency limit + timeout)
     T-->>R: output
     R->>J: save settled outcome
@@ -46,16 +47,16 @@ Each of these is a decision a team lead has to make once, for every agent featur
 
 | Guarantee | How | Proved by |
 |---|---|---|
-| **No promise without a record.** The call is on disk before `submit` returns `.accepted`. If the journal cannot write, the call is rejected with an error result and never runs. | `submit` saves the proposed record set first, and only then commits it to memory. | `testSubmitJournalsTheCallBeforeReplyingRunning`, `testJournalFailureRejectsTheCallAndNeverRunsIt` |
+| **No promise without a record.** A call is on disk before `submit` returns `.accepted`, an approval is on disk before the tool may run, and a start is on disk before `execute` is called. If any of these writes fails, that step does not happen (the call is rejected, the approval throws, or the call fails without running). | `submit`, `approve` and the start of each attempt save the proposed state first and adopt it only if the save succeeded. | `testSubmitJournalsTheCallBeforeReplyingRunning`, `testJournalFailureRejectsTheCallAndNeverRunsIt`, `testApprovalThatCannotBeRecordedIsRefusedAndTheToolDoesNotRun`, `testCallWhoseStartCannotBeRecordedNeverRunsAndIsSafeToStartAfterACrash` |
 | **One outcome per call.** The first outcome wins. A result that arrives after a timeout or cancellation is discarded and counted in `metrics.lateResultsDiscarded`. | One pure transition function, `ToolJobRecord.applying(_:)`, refuses every change to a settled record. | `testTimeoutSettlesTheCallAndALateResultIsDiscarded`, plus a checker that fails against a deliberately broken transition function (`testCheckerCatchesAnImplementationThatLetsALateResultOverwrite`) |
-| **Every accepted call is answered, or deliberately dropped.** A call that was running when the process died settles as `.interrupted` on next launch, or is rerun if its tool declares `.rerunFromStart`. | `ToolRuntime.init` repairs the journal before accepting work (`RecoveryReport`). | `testRecoveryRepairsWhatADeadProcessLeft`, `testRequeuedCallWaitsForResumeThenRunsAgain` |
+| **Every accepted call is answered, or deliberately dropped.** A call that was running when the process died settles as `.interrupted` on next launch, or is rerun if its tool declares `.rerunFromStart`. A call left `queued` never started, so it is started. | `ToolRuntime.init` repairs the journal before accepting work (`RecoveryReport`). | `testRecoveryRepairsWhatADeadProcessLeft`, `testRequeuedCallWaitsForResumeThenRunsAgain` |
 | **Same payload until acknowledged, never after.** Across relaunches. | Delivery is a pull (`pendingDeliveries`) plus an explicit `acknowledge`, both journaled. | `testDeliveryContractAcrossARelaunch` (with a trace checker that also fails on a broken trace) |
-| **No cross-conversation leaks.** A result is only offered while its branch is current. Editing the request or switching chats drops it; unfinished work is cancelled. | `ConversationCursor(sessionID, branchID)` on every record. | `testNewBranchCancelsUnfinishedWorkAndDropsUndeliveredResults`, `testRecoveryDropsResultsOfAnotherBranch` |
+| **Results stay with their conversation.** A result is only offered, and can only be acknowledged, while its own session and branch are current. Editing the request drops the old branch's results and cancels its unfinished work. Switching to another chat loses nothing: that chat's results wait until the user returns. | `ConversationCursor(sessionID, branchID)` on every record; `advance(to:)` and `endSession(_:)`. | `testNewBranchCancelsUnfinishedWorkAndDropsUndeliveredResults`, `testAnotherChatKeepsItsCallsAndGetsTheResultWhenTheUserReturns`, `testEndSessionCancelsUnfinishedCallsAndDropsUnsentResults` |
 | **A duplicate `tool_use_id` never runs twice**; the same id with different input is a conflict, not a retry. | Lookup by id before anything else in `submit`. | `testDuplicateToolUseIDRunsTheToolOnce`, `testSameIDWithDifferentInputIsAConflictNotARetry` |
-| **Bounded.** At most `maxPendingJobs` calls are owed at once (more are rejected with a visible error: backpressure the model can read), and at most `maxRetainedHandedOffJobs` finished records are kept. | Checked in `submit`; oldest-first compaction. | `testPendingLimitAppliesBackpressure`, `testHandedOffRecordsAreCompactedOldestFirst` |
+| **Bounded.** At most `maxPendingJobs` calls are owed at once (more are rejected with a visible error: backpressure the model can read), inputs over `maxInputBytes` are rejected, and at most `maxRetainedHandedOffJobs` finished records are kept. | Checked in `submit`; oldest-first compaction. | `testPendingLimitAppliesBackpressure`, `testInputLargerThanTheCapIsRejected`, `testHandedOffRecordsAreCompactedOldestFirst` |
 | **Internal errors stay internal.** Only errors adopting `ModelVisibleError` reach the model; anything else becomes a generic message. | `ToolRuntime.outcome(for:)` | `testOnlyModelVisibleErrorsReachTheModel` |
 
-Every row above also has a mutant in `scripts/mutation-check.sh`: the script deletes or weakens the guard, rebuilds, and requires a test to fail. CI runs it on every push.
+Every row above also has at least one mutant in `scripts/mutation-check.sh`: the script deletes or weakens the guard, rebuilds, and requires a test to fail. CI runs it on every push.
 
 ## Using it
 
@@ -87,13 +88,18 @@ case nil:                  break                                      // duplica
 }
 
 // Whenever the runtime changes (observe()) or your transport reconnects:
-for result in await runtime.pendingDeliveries() {
+let cursorAtFetch = chat.cursor
+let batch = await runtime.pendingDeliveries()
+guard chat.cursor == cursorAtFetch else { return }   // the user moved on while we fetched
+for result in batch {
     send(toolResult: result.id, content: result.content, isError: result.isError)
 }
-await runtime.acknowledge(sentIDs)
+await runtime.acknowledge(batch.map(\.id))
 
-// The user edited a message at or before the tool calls, or opened another chat:
+// The user edited a message at or before the tool calls (new branch), or opened another chat:
 await runtime.advance(to: newCursor)
+// A chat was deleted:
+await runtime.endSession(deletedChat.id)
 ```
 
 Approval is state, not a callback: a call whose policy asks for approval sits in `.awaitingApproval` (journaled, so it survives a relaunch) until the UI calls `approve(_:)` or `deny(_:)`. `observe()` gives the UI a snapshot stream.
@@ -101,38 +107,42 @@ Approval is state, not a callback: a call whose policy asks for approval sits in
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.0.0")
+.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.1.0")
 ```
 
 ## Design decisions and what I rejected
 
-**Journal before reply, not after.** The alternative, replying "running" and journaling in the background, is faster by one file write and wrong: a kill between the two leaves the model waiting for a call the next process has never heard of. One small atomic write is the price of never making a promise you cannot keep.
+**Journal before acting, not after.** The alternative, replying "running" (or starting the tool) and journaling in the background, is faster by one file write and wrong. A kill between the two leaves the model waiting for a call the next process has never heard of, or, worse, makes the next process think a side-effecting tool never started and run it again. So three writes are strict: the call before "running", the approval before the tool may run, and the start before `execute`. Everything else (a settlement, an acknowledgement) is best-effort, because losing it in a crash is already handled: a lost settlement comes back as `.interrupted`, a lost acknowledgement means the result is offered once more.
 
-**A whole-snapshot JSON file, not SwiftData or SQLite.** The research brief for this topic suggested SwiftData. I chose a protocol (`ToolJournal`) with a file implementation instead. `ModelContext` is not `Sendable`, so using it from an actor means either a dedicated model actor or hopping to the main actor for every state change; both add suspension points inside what is currently an atomic transition. Writing the whole set is O(records), but the runtime bounds records to a few hundred, and it has a property an append log lacks: any successful write repairs every earlier failed one. If your app already has a database, implement `ToolJournal` on it; the runtime does not care.
+**A whole-snapshot JSON file, not SwiftData or SQLite.** The research brief for this topic suggested SwiftData. I chose a protocol (`ToolJournal`) with a file implementation instead. `ModelContext` is not `Sendable`, so using it from an actor means either a dedicated model actor or hopping to the main actor for every state change; both add suspension points inside what is currently an atomic transition. Writing the whole set is O(records), but the runtime bounds the record count and the input size, and it has a property an append log lacks: any successful write repairs every earlier failed one. If your app already has a database, implement `ToolJournal` on it; the runtime does not care.
 
 **One pure transition function.** Every change to a record goes through `ToolJobRecord.applying(_:)`, which returns a new record or a reason for refusal. The race between "the tool finished" and "the timeout fired" is not handled by timing; it is handled by the second event being refused. That makes the hardest property (first outcome wins) testable without threads, and checkable against a broken implementation.
 
-**No `await` inside the actor's methods.** Every public method of `ToolRuntime` is synchronous on the actor. Actor reentrancy bugs come from a check, an `await`, then an act on stale state; there is nowhere for that to happen here. The only suspension points are in the worker tasks, which report back through synchronous methods that re-check the record (and its attempt number) before changing anything.
+**No `await` inside the actor's methods.** Every public method of `ToolRuntime` is synchronous on the actor. Actor reentrancy bugs come from a check, an `await`, then an act on stale state; there is nowhere for that to happen here. The only suspension points are in the worker and timer tasks (and the hop that removes a finished observer), which report back through synchronous methods that re-check the record (and its attempt number) before changing anything.
 
-**A timed-out tool keeps its slot until it really returns.** Freeing the slot at the timeout would let the next call start while the old one is still burning CPU or holding the camera. The slot tracks work, not bookkeeping. A tool that ignores cancellation is slow to free its slot, and `testTimedOutToolKeepsItsSlotUntilItReallyReturns` pins that down.
+**A timed-out tool keeps its slot until it really returns.** Freeing the slot at the timeout would let the next call start while the old one is still burning CPU or holding the camera. The slot tracks work, not bookkeeping. One static function, `runAttempt`, owns the slot for an attempt and releases it exactly once on every path, which is why it is tested on its own.
 
-**Branches, not revision numbers.** A first design counted conversation revisions and treated any newer revision as "stale". That is wrong for async tools: Claude *keeps working* after "running", so the transcript grows while the tool runs, and the result is still wanted. What actually invalidates a result is the turn that asked for it disappearing (an edit or regenerate at or before the call). So the cursor carries a branch id that the app changes only then.
+**Branches drop results; sessions keep them.** A first design counted conversation revisions and treated any newer revision as "stale". That is wrong for async tools: Claude *keeps working* after "running", so the transcript grows while the tool runs, and the result is still wanted. What actually invalidates a result is the turn that asked for it disappearing (an edit or regenerate at or before the call), so the cursor carries a branch id that the app changes only then. A second draft also dropped results when the user switched chats; that just recreated the first failure in "Why this matters" for the chat they left. Now another session's results wait for it, and `endSession` exists for a chat that is really gone.
 
 **Rerun is opt-in per tool.** The default for a crash-interrupted call is to tell the model it was interrupted. Rerunning is only safe if `execute` is idempotent: the first attempt may have finished its side effects (a share, a write) before the process died. A photo scan opts in; a "share with my coach" tool does not.
 
 **`.auto` approval is a local rule.** The three policy names follow Claude Managed Agents (`auto`, `always_ask`, `always_allow`). What `.auto` means here is this package's own rule: read-only tools run, side-effecting tools ask. It is not a claim about how the hosted service decides.
 
-**Transport-agnostic.** The runtime returns `ImmediateReply.running`, final `OutgoingToolResult`s and nothing else. It does not build Messages API JSON. That keeps it independent of SDK versions and testable without a network, and it is the part of this design I would expect to change least.
+**Transport-agnostic.** The runtime returns `ImmediateReply.running`, final `OutgoingToolResult`s and nothing else. It does not build Messages API JSON. That keeps it independent of SDK versions and testable without a network.
 
 ## Honest limits
 
-- **It does not encode the wire format.** It tells you *what* to send ("running" now, this final content and `is_error` later); your client builds the `tool_result` blocks. Check the exact field that marks a result as running against Anthropic's async-tools documentation for your SDK version; the package was written from the GA announcement, not from SDK source.
+- **It does not encode the wire format.** It tells you *what* to send ("running" now, this final content and `is_error` later); your client builds the `tool_result` blocks. The package was written from a public write-up of the GA release, without Anthropic's async-tools documentation or SDK source, so field names are deliberately not encoded; check them against the docs for your SDK version.
 - **"Exactly once" needs your transport's help.** The runtime offers each final result, with the same payload, until you acknowledge it, and never after. If the app dies between sending and acknowledging, the result is offered again on next launch. The receiving side must treat a second final result for the same `tool_use_id` as a duplicate.
+- **Serialise sending with conversation changes.** Delivery is a pull: a batch fetched before `advance(to:)` could still be sent after it. Compare the cursor after fetching, as in the example above.
+- **Durable against process death, not power loss.** `FileToolJournal` replaces its file atomically but does not `fsync`; a power loss or kernel panic right after a save can lose that save.
+- **It stores tool data.** The journal holds tool inputs and outputs in plain JSON, for unfinished calls and up to `maxRetainedHandedOffJobs` finished ones. It is excluded from backups by default and readable after first unlock (or only while unlocked, with `.completeFileProtection`; then, while the device is locked, the runtime cannot start, `submit` and `approve` refuse, and queued calls fail instead of starting). Inputs are capped by `maxInputBytes`; outputs are not capped, because they come from your own tools.
+- **One runtime per journal file.** There is no file lock. Do not open the same file from two runtimes or from an app extension.
 - **No background-execution policy.** The runtime does not request `BGContinuedProcessingTask` or background time; that is the host app's decision. What it does guarantee is that being killed is survivable: the call is answered (interrupted or rerun) on next launch.
 - **No server relay.** While the app is suspended, nothing talks to the API. A relay that holds the conversation open is out of scope.
 - **Compaction forgets.** After a finished record is compacted (oldest first, beyond `maxRetainedHandedOffJobs`), a duplicate of that `tool_use_id` is treated as new. Real duplicates come from retries within seconds; size the limit to your traffic.
 - **Cancellation is cooperative.** `cancel` and timeouts cancel the tool's task. A tool that ignores cancellation keeps running (and keeps its slot) until it returns; its result is discarded.
-- **Journal write failures after acceptance are counted, not fatal.** The in-memory state goes on, `metrics.journalWriteFailures` counts the miss, and the next successful write stores the full set again. If the process dies before that write, the last saved state is what recovery sees.
+- **Call `shutdown()` before replacing a runtime.** Releasing a runtime cancels its work, but `shutdown()` is what guarantees nothing more is written.
 
 ## Verification
 

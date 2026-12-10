@@ -9,14 +9,23 @@ public struct RuntimeConfiguration: Sendable {
     /// Delivered or dropped records kept so a late duplicate `tool_use_id` is
     /// still recognised. The oldest are removed first.
     public let maxRetainedHandedOffJobs: Int
-    /// Cancel unfinished calls when their branch or session goes away (saves
-    /// battery and data). When false they run on and their results are dropped.
+    /// Cancel unfinished calls when their branch is abandoned (saves battery and
+    /// data). When false they run on and their results are dropped.
     public let cancelAbandonedWork: Bool
+    /// Largest tool input accepted, in bytes of encoded JSON. Every journal write
+    /// rewrites every stored input, so a hostile or runaway input must not get in.
+    public let maxInputBytes: Int
 
-    public init(maxPendingJobs: Int = 32, maxRetainedHandedOffJobs: Int = 256, cancelAbandonedWork: Bool = true) {
+    public init(
+        maxPendingJobs: Int = 32,
+        maxRetainedHandedOffJobs: Int = 256,
+        cancelAbandonedWork: Bool = true,
+        maxInputBytes: Int = 64 * 1_024
+    ) {
         self.maxPendingJobs = max(1, maxPendingJobs)
         self.maxRetainedHandedOffJobs = max(0, maxRetainedHandedOffJobs)
         self.cancelAbandonedWork = cancelAbandonedWork
+        self.maxInputBytes = max(2, maxInputBytes)  // "{}" is the smallest object
     }
 }
 
@@ -60,7 +69,9 @@ public enum RejectReason: String, Hashable, Sendable {
     case journalUnavailable
     /// The input holds NaN or infinity, which JSON cannot store.
     case unencodableInput
-    /// The call belongs to a branch or session that is no longer current.
+    /// The encoded input is larger than `RuntimeConfiguration.maxInputBytes`.
+    case inputTooLarge
+    /// The call does not belong to the current session and branch.
     case notCurrentConversation
     case shutDown
 
@@ -71,6 +82,7 @@ public enum RejectReason: String, Hashable, Sendable {
         case .overCapacity: return "Too many tool calls are already in progress on this device. Try again later."
         case .journalUnavailable: return "The app could not record this tool call, so it was not started."
         case .unencodableInput: return "The tool input contains a number that is not finite."
+        case .inputTooLarge: return "The tool input is too large for this app to accept."
         case .notCurrentConversation: return "This tool call belongs to an earlier version of the conversation."
         case .shutDown: return "The tool runtime has stopped."
         }
@@ -94,6 +106,8 @@ public struct RecoveryReport: Hashable, Sendable {
     public internal(set) var interrupted: [ToolUseID] = []
     /// Were running, and their tool allows a rerun; back in the queue.
     public internal(set) var requeued: [ToolUseID] = []
+    /// Were queued and had never started; they start on `resumeRecoveredWork()`.
+    public internal(set) var notYetStarted: [ToolUseID] = []
     /// Still waiting for the user.
     public internal(set) var awaitingApproval: [ToolUseID] = []
     /// Their tool is no longer registered; settled as failed.
@@ -107,6 +121,8 @@ public struct RecoveryReport: Hashable, Sendable {
 public enum ToolRuntimeError: Error, Equatable, Sendable {
     case unknownJob(ToolUseID)
     case refused(ToolUseID, TransitionError)
+    /// The change could not be recorded, so it was not made.
+    case journalUnavailable(ToolUseID)
     case shutDown
 }
 
@@ -115,8 +131,9 @@ public struct RuntimeMetrics: Hashable, Sendable {
     /// Results that arrived after the call had already settled (timed out, or
     /// cancelled) and were discarded. The first outcome always wins.
     public internal(set) var lateResultsDiscarded = 0
-    /// Journal writes that threw after the call was accepted. The in-memory state
-    /// is kept, and the next successful write stores the full set again.
+    /// Journal writes that threw. A failed write of a submit, an approval or a
+    /// start undoes that change (see `ToolRuntime`); any other failed write keeps
+    /// the in-memory state, and the next successful write stores the full set.
     public internal(set) var journalWriteFailures = 0
     /// Records removed by the retention limit.
     public internal(set) var recordsCompacted = 0

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Mutation check: each `run` line deletes or weakens one guard listed in the
-# README under "What the mutation check covers", rebuilds, runs the tests,
+# Mutation check: each `run` line deletes or weakens one guard behind a row of
+# the README's "What the runtime guarantees" table (plus policy, gate, journal
+# and id guards), rebuilds, runs the tests,
 # and restores the file. Every mutant must
 # be "killed" (a test fails, or the run exceeds 10 minutes). A mutant that
 # does not compile, or a pattern that does not match the source exactly
@@ -102,10 +103,20 @@ run duplicate-input-checked $S/ToolRuntime.swift 'guard existing.toolName == cal
 run submit-current-branch   $S/ToolRuntime.swift 'guard callCursor == cursor else { return .rejected(call.id, .notCurrentConversation) }' ''
 run submit-capacity         $S/ToolRuntime.swift 'guard pending < configuration.maxPendingJobs else' 'guard true else'
 run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .rejected(call.id, .unencodableInput) }' ''
-run approve-launches        $S/ToolRuntime.swift 'try apply(.approve, to: id)
-        launchWorker(for: id)' 'try apply(.approve, to: id)'
+run approve-launches        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
+        launchWorker(for: id)' 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }'
+run approve-journaled       $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }' 'records = proposed; persist()'
+run input-capped            $S/ToolRuntime.swift 'encoded.count <= configuration.maxInputBytes else {' 'encoded.count >= 0 else {'
 
 # Workers, timeouts, cancellation (ToolRuntime.swift)
+run start-journaled        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else {
+            let message' 'records = proposed; persist()
+        guard true else {
+            let message'
+run granted-slot-released   $S/ToolRuntime.swift 'guard !Task.isCancelled, let attempt = await start() else {
+            await gate.release()' 'guard !Task.isCancelled, let attempt = await start() else {'
+run late-result-published   $S/ToolRuntime.swift 'workers[id] = nil
+            publish()' 'workers[id] = nil'
 run timeout-fires           $S/ToolRuntime.swift 'await self?.timeOut(id, attempt: attempt)' '_ = attempt'
 run timer-cancelled         $S/ToolRuntime.swift 'timers.removeValue(forKey: id)?.cancel()' '_ = timers.removeValue(forKey: id)'
 run worker-cancelled        $S/ToolRuntime.swift 'workers.removeValue(forKey: id)?.cancel()' '_ = workers.removeValue(forKey: id)'
@@ -117,7 +128,12 @@ run error-truncated         $S/ToolRuntime.swift '.prefix(ToolOutcome.maxMessage
 run delivery-order          $S/ToolRuntime.swift '.sorted { ($0.settledSequence ?? 0, $0.submittedSequence) < ($1.settledSequence ?? 0, $1.submittedSequence) }
             .compactMap' '.sorted { $0.submittedSequence < $1.submittedSequence }
             .compactMap'
-run late-branch-dropped     $S/ToolRuntime.swift 'if let record = records[id], record.phase == .settled, record.cursor != cursor,' 'if let record = records[id], record.phase == .settled, false,'
+run late-branch-dropped     $S/ToolRuntime.swift 'if let record = records[id], record.phase == .settled, Self.isAbandoned(record.cursor, current: cursor),' 'if let record = records[id], record.phase == .settled, false,'
+run other-session-kept      $S/ToolRuntime.swift 'recordCursor.sessionID == current.sessionID && recordCursor.branchID != current.branchID' 'recordCursor != current'
+run ack-current-cursor      $S/ToolRuntime.swift 'guard let record = records[id], record.cursor == cursor,
+                  case .success(let next) = record.applying(.markDelivered)' 'guard let record = records[id],
+                  case .success(let next) = record.applying(.markDelivered)'
+run end-session-drops       $S/ToolRuntime.swift 'if case .success(let dropped) = current.applying(.drop(.sessionEnded)) {' 'if false, case .success(let dropped) = current.applying(.drop(.sessionEnded)) {'
 run abandoned-cancelled     $S/ToolRuntime.swift 'guard cancelAbandoned else { continue }' 'guard false else { continue }'
 run compaction              $S/ToolRuntime.swift 'for record in oldest { records[record.id] = nil }' '_ = oldest'
 
@@ -125,6 +141,7 @@ run compaction              $S/ToolRuntime.swift 'for record in oldest { records
 run recover-interrupted     $S/ToolRuntime.swift 'repaired = settle(record, .interrupted)' 'repaired = record'
 run recover-rerun-policy    $S/ToolRuntime.swift 'if executor.policy.interruption == .rerunFromStart,' 'if false,'
 run recover-unknown-tool    $S/ToolRuntime.swift 'if record.phase != .settled, executors[record.toolName] == nil {' 'if false {'
+run recover-not-started     $S/ToolRuntime.swift 'report.notYetStarted.append(record.id)' ''
 run resume-launches         $S/ToolRuntime.swift 'launchWorker(for: record.id)' '_ = record'
 
 # Policy, gate, journal, ids
@@ -134,8 +151,11 @@ run gate-limit              $S/ConcurrencyGate.swift 'if inUse < limit, waiters.
 run gate-fifo               $S/ConcurrencyGate.swift 'let next = waiters.removeFirst()' 'let next = waiters.removeLast()'
 run gate-no-negative        $S/ConcurrencyGate.swift 'guard inUse > 0 else { return }' ''
 run journal-newer-format    $S/ToolJournal.swift 'guard probe.formatVersion <= Self.formatVersion else {' 'guard true else {'
-run journal-duplicates      $S/ToolJournal.swift 'for record in records where !seen.insert(record.id).inserted {' 'for record in records where false && !seen.insert(record.id).inserted {'
-run id-length-cap           $S/ToolCall.swift 'rawValue.count <= Self.maxLength else { return nil }' 'true else { return nil }'
+run journal-duplicates      $S/ToolJournal.swift 'guard seen.insert(record.id).inserted else { throw JournalError.duplicateRecord(record.id) }' ''
+run journal-well-formed     $S/ToolJournal.swift 'guard record.isWellFormed else { throw JournalError.invalidRecord(record.id) }' ''
+run journal-no-backup       $S/ToolJournal.swift 'values.isExcludedFromBackup = true' 'values.isExcludedFromBackup = false'
+run id-length-cap           $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'true else { return nil }'
+run id-cap-counts-bytes     $S/ToolCall.swift 'rawValue.utf8.count <= Self.maxLength else { return nil }' 'rawValue.count <= Self.maxLength else { return nil }'
 
 echo "survivors: $SURVIVORS"
 exit $SURVIVORS
