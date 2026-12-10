@@ -44,7 +44,8 @@ public final class InMemoryToolJournal: ToolJournal, @unchecked Sendable {
 /// a tool that finishes in the background while the screen is locked can still
 /// record its result. Pass `.completeFileProtection` if your tool inputs are
 /// sensitive enough that the journal must be unreadable whenever the device is
-/// locked; saves made while locked then fail and are retried on the next change.
+/// locked; a save made while locked then fails, is counted in
+/// `RuntimeMetrics.journalWriteFailures`, and the next successful save writes the full set.
 public struct FileToolJournal: ToolJournal {
     public static let formatVersion = 1
 

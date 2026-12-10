@@ -47,8 +47,8 @@ public enum ToolOutcome: Hashable, Sendable, Codable {
         case .cancelled(.branchAbandoned), .cancelled(.sessionEnded):
             return "This tool call was cancelled because the conversation moved on."
         case .interrupted:
-            return "The app was closed while this tool was running, so it did not finish. "
-                + "It is safe to ask for it again."
+            return "The app was closed while this tool was running, so its result is unknown. "
+                + "If the tool changes anything, it may already have done so."
         }
     }
 }
