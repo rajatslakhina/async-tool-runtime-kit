@@ -103,7 +103,14 @@ run deliver-needs-settled   $S/ToolJob.swift 'guard phase == .settled else { ret
 run journal-before-reply    $S/ToolRuntime.swift 'try journal.save(Array(proposed.values))' '_ = proposed'
 run duplicate-detected      $S/ToolRuntime.swift 'if let existing = records[call.id] {' 'if let existing = records[call.id], false {'
 run duplicate-input-checked $S/ToolRuntime.swift 'guard existing.toolName == call.toolName, existing.input == call.input else {' 'guard true else {'
-run submit-current-branch   $S/ToolRuntime.swift 'guard callCursor == cursor else { return .notCurrentConversation }' ''
+run submit-current-branch   $S/ToolRuntime.swift 'guard !Self.isAbandoned(callCursor, current: cursor) else { return .notCurrentConversation }' ''
+run deliveries-for-cursor   $S/ToolRuntime.swift 'guard expected == cursor else { return [] }' ''
+run offered-pruned          $S/ToolRuntime.swift 'offered = offered.filter { records[$0]?.delivery == .pending }' ''
+run unknown-running-interrupted $S/ToolRuntime.swift 'repaired = settle(record, record.phase == .running
+                    ? .interrupted
+                    :' 'repaired = settle(record, false
+                    ? .interrupted
+                    :'
 run submit-capacity         $S/ToolRuntime.swift 'guard pending < configuration.maxPendingJobs else' 'guard true else'
 run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .unencodableInput }' ''
 run rejection-remembered    $S/ToolRuntime.swift 'if let earlier = rejections[call.id] {' 'if let earlier = rejections[call.id], false {'

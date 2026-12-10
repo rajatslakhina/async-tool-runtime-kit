@@ -71,7 +71,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(unknown, .rejected(toolID("toolu_1"), .unknownTool))
         let nan = await runtime.submit(call("toolu_2", "scan", .array([.number(.nan)])), cursor: mainCursor)
         XCTAssertEqual(nan, .rejected(toolID("toolu_2"), .unencodableInput))
-        let otherBranch = ConversationCursor(sessionID: "s1", branchID: "b2")
+        let otherBranch = ConversationCursor(sessionID: "s1", branchID: "b2")  // same chat, other branch
         let stale = await runtime.submit(call("toolu_3", "scan"), cursor: otherBranch)
         XCTAssertEqual(stale, .rejected(toolID("toolu_3"), .notCurrentConversation))
         let snapshot = await runtime.snapshot()
@@ -358,6 +358,54 @@ final class RuntimeTests: XCTestCase {
         await runtime.advance(to: otherChat)
         let ackAfterSwitch = await runtime.acknowledge([toolID("toolu_1")])
         XCTAssertEqual(ackAfterSwitch, 0)
+    }
+
+    func testAnotherChatCanStartToolsButAnAbandonedBranchCannot() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan])
+        let backgroundChat = ConversationCursor(sessionID: "s2", branchID: "b1")
+        let fromBackground = await runtime.submit(call("toolu_bg", "scan"), cursor: backgroundChat)
+        XCTAssertEqual(fromBackground, .accepted(toolID("toolu_bg")), "a response still streaming in another chat may start tools")
+        let oldBranch = ConversationCursor(sessionID: "s1", branchID: "b0")
+        let fromOldBranch = await runtime.submit(call("toolu_old", "scan"), cursor: oldBranch)
+        XCTAssertEqual(fromOldBranch, .rejected(toolID("toolu_old"), .notCurrentConversation))
+        await eventually { scan.inFlight == 1 }
+        scan.completeAll()
+        await eventually { await runtime.phase(of: "toolu_bg") == .settled }
+        let offeredHere = await runtime.pendingDeliveries()
+        XCTAssertTrue(offeredHere.isEmpty, "its result waits for its own chat")
+    }
+
+    func testPendingDeliveriesForAStaleCursorIsEmpty() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan])
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        scan.completeAll()
+        await eventually { await runtime.pendingDeliveries(for: mainCursor).count == 1 }
+        let stale = await runtime.pendingDeliveries(for: ConversationCursor(sessionID: "s1", branchID: "b9"))
+        XCTAssertTrue(stale.isEmpty, "the app's idea of the cursor is checked on the actor, with the fetch")
+    }
+
+    func testAnOfferForAForgottenCallDoesNotCarryOverToANewCallWithTheSameID() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan], configuration: RuntimeConfiguration(maxRetainedHandedOffJobs: 0))
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        scan.completeAll()
+        await eventually { await runtime.pendingDeliveries().count == 1 }  // offered, never acknowledged
+        // The user edits the request: the result is dropped and, with no retention,
+        // forgotten. Back on the original branch the id is reused for a new call.
+        await runtime.advance(to: ConversationCursor(sessionID: "s1", branchID: "b2"))
+        await runtime.advance(to: mainCursor)
+        let snapshotAfterForget = await runtime.snapshot()
+        XCTAssertTrue(snapshotAfterForget.isEmpty)
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        scan.completeAll()
+        await eventually { await runtime.phase(of: "toolu_1") == .settled }
+        let early = await runtime.acknowledge([toolID("toolu_1")])
+        XCTAssertEqual(early, 0, "the old offer must not let the new result be acknowledged unseen")
     }
 
     func testOnlyResultsThatWereOfferedCanBeAcknowledged() async throws {

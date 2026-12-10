@@ -81,7 +81,7 @@ public enum RejectReason: String, Hashable, Sendable {
     case unencodableInput
     /// The encoded input is larger than `RuntimeConfiguration.maxInputBytes`.
     case inputTooLarge
-    /// The call does not belong to the current session and branch.
+    /// The call belongs to an abandoned branch of the open conversation.
     case notCurrentConversation
     case shutDown
 
@@ -93,7 +93,7 @@ public enum RejectReason: String, Hashable, Sendable {
         case .journalUnavailable: return "The app could not record this tool call, so it was not started."
         case .unencodableInput: return "The tool input contains a number that is not finite."
         case .inputTooLarge: return "The tool input is too large for this app to accept."
-        case .notCurrentConversation: return "This tool call does not belong to the conversation that is open in the app."
+        case .notCurrentConversation: return "This tool call belongs to an earlier version of the conversation."
         case .shutDown: return "The tool runtime has stopped."
         }
     }
@@ -120,7 +120,8 @@ public struct RecoveryReport: Hashable, Sendable {
     public internal(set) var notYetStarted: [ToolUseID] = []
     /// Still waiting for the user.
     public internal(set) var awaitingApproval: [ToolUseID] = []
-    /// Their tool is no longer registered; settled as failed.
+    /// Their tool is no longer registered: settled as `.interrupted` if they were
+    /// running (they may have acted), otherwise as failed.
     public internal(set) var unknownTool: [ToolUseID] = []
     /// Settled before the process died and still owed to the model. (Calls this
     /// recovery settled and still owes are listed under `interrupted` and

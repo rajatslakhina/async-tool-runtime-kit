@@ -44,6 +44,7 @@ final class RecoveryTests: XCTestCase {
             persisted("toolu_export", tool: "export", phase: .running, sequence: 2),
             persisted("toolu_ask", tool: "export", phase: .awaitingApproval, sequence: 3),
             persisted("toolu_gone", tool: "removed_in_update", phase: .queued, sequence: 4),
+            persisted("toolu_gonerun", tool: "removed_in_update", phase: .running, sequence: 6),
             persisted("toolu_owed", tool: "scan", phase: .settled, outcome: .succeeded(ToolOutput("x")), sequence: 5),
         ])
         let runtime = try ToolRuntime(
@@ -52,14 +53,15 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(report.requeued, [toolID("toolu_scan")])
         XCTAssertEqual(report.interrupted, [toolID("toolu_export")])
         XCTAssertEqual(report.awaitingApproval, [toolID("toolu_ask")])
-        XCTAssertEqual(report.unknownTool, [toolID("toolu_gone")])
+        XCTAssertEqual(report.unknownTool, [toolID("toolu_gone"), toolID("toolu_gonerun")])
         XCTAssertEqual(report.undelivered, [toolID("toolu_owed")], "settled by the last process and still owed")
 
         let saved = try journal.load()
         let byID = Dictionary(uniqueKeysWithValues: saved.map { ($0.id.rawValue, $0) })
         XCTAssertEqual(byID["toolu_scan"]?.phase, .queued)
         XCTAssertEqual(byID["toolu_export"]?.outcome, .interrupted, "repair is written back at once")
-        XCTAssertEqual(byID["toolu_gone"]?.outcome?.isError, true)
+        XCTAssertEqual(byID["toolu_gone"]?.outcome, .failed(message: "This tool is no longer available in the app."))
+        XCTAssertEqual(byID["toolu_gonerun"]?.outcome, .interrupted, "it was running, so it may already have acted")
     }
 
     func testRequeuedCallWaitsForResumeThenRunsAgain() async throws {

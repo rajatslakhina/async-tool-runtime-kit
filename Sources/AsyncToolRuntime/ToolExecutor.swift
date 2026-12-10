@@ -1,9 +1,8 @@
 import Foundation
 
-/// Who decides whether a call may run. The three names follow Claude Managed
-/// Agents' permission policies; what `.auto` means here is this package's own
-/// mapping (see `ToolPolicy.requiresApproval`), not a claim about how the
-/// hosted service decides.
+/// Who decides whether a call may run. `.alwaysAsk` and `.alwaysAllow` mirror
+/// Claude Managed Agents' `always_ask` / `always_allow` permission policies;
+/// `.auto` is this package's own rule (see `ToolPolicy.requiresApproval`).
 public enum ApprovalPolicy: String, Sendable, Codable {
     /// Read-only tools run at once; side-effecting tools wait for the user.
     case auto

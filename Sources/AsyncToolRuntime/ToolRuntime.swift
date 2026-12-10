@@ -165,7 +165,10 @@ public actor ToolRuntime {
     }
 
     private func admissionFailure(for call: ToolCall, cursor callCursor: ConversationCursor) -> RejectReason? {
-        guard callCursor == cursor else { return .notCurrentConversation }
+        // Another chat may start tools (a response still streaming in a chat the
+        // user left); its results wait for it. Only an abandoned branch of the
+        // open chat may not: the turn that asked is gone.
+        guard !Self.isAbandoned(callCursor, current: cursor) else { return .notCurrentConversation }
         guard executors[call.toolName] != nil else { return .unknownTool }
         guard call.input.isEncodableAsJSON else { return .unencodableInput }
         guard let encoded = try? JSONEncoder().encode(call.input),
@@ -317,6 +320,14 @@ public actor ToolRuntime {
     /// cursor may have changed since you fetched a batch, compare
     /// `currentCursor` before sending it.
     public func pendingDeliveries() -> [OutgoingToolResult] {
+        pendingDeliveries(for: cursor)
+    }
+
+    /// `pendingDeliveries()`, but empty unless `expected` is still the current
+    /// cursor: the check and the fetch happen in one step on the actor, so a
+    /// batch can never belong to a branch the app has already left.
+    public func pendingDeliveries(for expected: ConversationCursor) -> [OutgoingToolResult] {
+        guard expected == cursor else { return [] }
         if unsaved { retrySave() }
         guard !unsaved else { return [] }
         let batch = records.values
@@ -580,6 +591,7 @@ public actor ToolRuntime {
     }
 
     private func compact() {
+        defer { pruneOffered() }
         let handedOff = records.values.filter { $0.delivery.isHandedOff }
         let excess = handedOff.count - configuration.maxRetainedHandedOffJobs
         guard excess > 0 else { return }
@@ -588,6 +600,13 @@ public actor ToolRuntime {
             .prefix(excess)
         for record in oldest { records[record.id] = nil }
         metrics.recordsCompacted = Self.bump(metrics.recordsCompacted, by: excess)
+    }
+
+    /// Forgets offers that can no longer be acknowledged (dropped, delivered or
+    /// compacted), so the set stays bounded and a later call reusing a compacted
+    /// id must be offered again before it can be acknowledged.
+    private func pruneOffered() {
+        offered = offered.filter { records[$0]?.delivery == .pending }
     }
 
     /// Best-effort save for changes that are safe to lose in a crash, because
@@ -737,7 +756,11 @@ public actor ToolRuntime {
         for record in loaded.sorted(by: { $0.submittedSequence < $1.submittedSequence }) {
             var repaired = record
             if record.phase != .settled, executors[record.toolName] == nil {
-                repaired = settle(record, .failed(message: "This tool is no longer available in the app."))
+                // A call that was running may already have acted, so it gets the
+                // interrupted answer; one that never started is simply unavailable.
+                repaired = settle(record, record.phase == .running
+                    ? .interrupted
+                    : .failed(message: "This tool is no longer available in the app."))
                 report.unknownTool.append(record.id)
             } else if let executor = executors[record.toolName] {
                 switch record.phase {
