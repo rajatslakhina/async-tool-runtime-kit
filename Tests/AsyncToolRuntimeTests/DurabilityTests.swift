@@ -278,6 +278,46 @@ final class DurabilityTests: XCTestCase {
         await eventually { scan.inFlight == 0 }
     }
 
+    func testRejectedIDKeepsItsRejectionWhenRepeated() async throws {
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan], configuration: RuntimeConfiguration(maxPendingJobs: 1))
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        let rejected = await runtime.submit(call("toolu_2", "scan", .string("x")), cursor: mainCursor)
+        XCTAssertEqual(rejected, .rejected(toolID("toolu_2"), .overCapacity))
+        // Capacity comes back...
+        scan.completeAll()
+        await eventually { await runtime.pendingDeliveries().count == 1 }
+        await runtime.acknowledge([toolID("toolu_1")])
+        // ...but the model already has an error for toolu_2, so a stream retry of
+        // it must not now be accepted and answered a second, different way.
+        let repeated = await runtime.submit(call("toolu_2", "scan", .string("x")), cursor: mainCursor)
+        XCTAssertEqual(repeated, .rejected(toolID("toolu_2"), .overCapacity))
+        let changed = await runtime.submit(call("toolu_2", "scan", .string("y")), cursor: mainCursor)
+        XCTAssertEqual(changed, .rejected(toolID("toolu_2"), .conflictingDuplicate))
+        XCTAssertEqual(scan.callCount, 1)
+    }
+
+    func testObserverThatDeliversOnEverySnapshotDoesNotSpinWhileTheDiskIsFailing() async throws {
+        let journal = FlakyJournal()
+        let scan = ScriptedExecutor(name: "scan")
+        let runtime = try makeRuntime([scan], journal: journal)
+        _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        await eventually { scan.inFlight == 1 }
+        let stream = await runtime.observe()
+        // The README's pattern: fetch deliveries whenever the runtime changes.
+        let deliverer = Task { for await _ in stream { _ = await runtime.pendingDeliveries() } }
+        journal.setFailing(true)
+        scan.completeNext(with: .success(ToolOutput("ok")))
+        await eventually { await runtime.hasUnsavedChanges }
+        try await Task.sleep(for: .milliseconds(300))
+        let failures = await runtime.metrics.journalWriteFailures
+        XCTAssertLessThan(failures, 10, "a failed retry must not publish a snapshot that triggers another retry")
+        journal.setFailing(false)
+        await runtime.shutdown()
+        await deliverer.value
+    }
+
     func testReleasingTheRuntimeEndsObserverStreams() async throws {
         let ended = Flag()
         var runtime: ToolRuntime? = try makeRuntime([ScriptedExecutor(name: "t")])

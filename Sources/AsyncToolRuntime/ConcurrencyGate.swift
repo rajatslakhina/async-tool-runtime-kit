@@ -8,8 +8,9 @@ import Foundation
 /// - `release()` hands the slot straight to the oldest waiter, so a newcomer can
 ///   never overtake the line.
 /// - A waiter that is granted a slot and cancelled at almost the same moment may
-///   return normally; callers check `Task.isCancelled` after `acquire()` and
-///   release the slot themselves (the runtime does).
+///   return normally; callers must re-validate after `acquire()` and release
+///   the slot if they will not run (the runtime's `start` step refuses a call
+///   that has already settled).
 actor ConcurrencyGate {
     let limit: Int
     private(set) var inUse = 0

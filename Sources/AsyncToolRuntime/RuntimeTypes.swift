@@ -39,7 +39,9 @@ public enum SubmitReply: Hashable, Sendable {
     /// started. The original immediate reply stands, and the final result (if
     /// any is still owed) comes through `pendingDeliveries()`.
     case duplicate(ToolUseID, phase: JobPhase)
-    /// Not journaled and not started.
+    /// Not journaled and not started. A repeat of the same id with the same input
+    /// gets the same rejection while this runtime remembers it (see the README's
+    /// limits: rejections are not journaled).
     case rejected(ToolUseID, RejectReason)
 
     /// What to put in the `tool_result` you send now, or nil to send nothing new.
@@ -113,8 +115,8 @@ public struct RecoveryReport: Hashable, Sendable {
     /// Their tool is no longer registered; settled as failed.
     public internal(set) var unknownTool: [ToolUseID] = []
     /// Settled before the process died and still owed to the model. (Calls this
-    /// recovery settled are listed under `interrupted` and `unknownTool`; they are
-    /// owed too.)
+    /// recovery settled and still owes are listed under `interrupted` and
+    /// `unknownTool`; calls of an abandoned branch are dropped and listed nowhere.)
     public internal(set) var undelivered: [ToolUseID] = []
 
     public init() {}

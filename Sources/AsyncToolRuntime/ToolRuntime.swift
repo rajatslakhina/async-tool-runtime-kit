@@ -54,6 +54,11 @@ public actor ToolRuntime {
     private var resumed = false
     /// The in-memory state has changes the journal does not have yet.
     private var unsaved = false
+    /// Recent rejections, so a repeated `tool_use_id` gets the same answer
+    /// instead of being accepted after the model was already sent an error.
+    /// Bounded (oldest first); not journaled.
+    private var rejections: [ToolUseID: (toolName: String, input: JSONValue, reason: RejectReason)] = [:]
+    private var rejectionOrder: [ToolUseID] = []
 
     /// What the journal held when this runtime was created, after repair.
     public nonisolated let recovery: RecoveryReport
@@ -122,15 +127,18 @@ public actor ToolRuntime {
             }
             return .duplicate(call.id, phase: existing.phase)
         }
-        guard callCursor == cursor else { return .rejected(call.id, .notCurrentConversation) }
-        guard let executor = executors[call.toolName] else { return .rejected(call.id, .unknownTool) }
-        guard call.input.isEncodableAsJSON else { return .rejected(call.id, .unencodableInput) }
-        guard let encoded = try? JSONEncoder().encode(call.input),
-              encoded.count <= configuration.maxInputBytes else {
-            return .rejected(call.id, .inputTooLarge)
+        if let earlier = rejections[call.id] {
+            // The model already has an error for this id: give the same answer,
+            // even if capacity or the journal has recovered since.
+            guard earlier.toolName == call.toolName, earlier.input == call.input else {
+                return .rejected(call.id, .conflictingDuplicate)
+            }
+            return .rejected(call.id, earlier.reason)
         }
-        let pending = records.values.reduce(0) { $1.delivery == .pending ? $0 + 1 : $0 }
-        guard pending < configuration.maxPendingJobs else { return .rejected(call.id, .overCapacity) }
+        if let reason = admissionFailure(for: call, cursor: callCursor) {
+            return reject(call, reason)
+        }
+        guard let executor = executors[call.toolName] else { return reject(call, .unknownTool) }
 
         let needsApproval = executor.policy.requiresApproval
         let record = ToolJobRecord(
@@ -141,10 +149,33 @@ public actor ToolRuntime {
         proposed[call.id] = record
         // Durable before the model is told "running": never promise a result the
         // next process would not know it owes.
-        guard commitStrictly(proposed) else { return .rejected(call.id, .journalUnavailable) }
+        guard commitStrictly(proposed) else { return reject(call, .journalUnavailable) }
         if needsApproval { return .awaitingApproval(call.id) }
         launchWorker(for: call.id)
         return .accepted(call.id)
+    }
+
+    private func admissionFailure(for call: ToolCall, cursor callCursor: ConversationCursor) -> RejectReason? {
+        guard callCursor == cursor else { return .notCurrentConversation }
+        guard executors[call.toolName] != nil else { return .unknownTool }
+        guard call.input.isEncodableAsJSON else { return .unencodableInput }
+        guard let encoded = try? JSONEncoder().encode(call.input),
+              encoded.count <= configuration.maxInputBytes else { return .inputTooLarge }
+        let pending = records.values.reduce(0) { $1.delivery == .pending ? $0 + 1 : $0 }
+        guard pending < configuration.maxPendingJobs else { return .overCapacity }
+        return nil
+    }
+
+    /// Remembers the rejection (bounded, oldest dropped first) and returns it.
+    private func reject(_ call: ToolCall, _ reason: RejectReason) -> SubmitReply {
+        if rejections[call.id] == nil { rejectionOrder.append(call.id) }
+        rejections[call.id] = (call.toolName, call.input, reason)
+        let limit = max(1, configuration.maxRetainedHandedOffJobs)
+        while rejectionOrder.count > limit, !rejectionOrder.isEmpty {
+            let oldest = rejectionOrder.removeFirst()
+            rejections[oldest] = nil
+        }
+        return .rejected(call.id, reason)
     }
 
     /// Starts the calls recovery left in the queue. Idempotent.
@@ -268,7 +299,7 @@ public actor ToolRuntime {
     /// cursor may have changed since you fetched a batch, compare
     /// `currentCursor` before sending it.
     public func pendingDeliveries() -> [OutgoingToolResult] {
-        if unsaved { persist() }
+        if unsaved { retrySave() }
         guard !unsaved else { return [] }
         return records.values
             .filter { $0.phase == .settled && $0.delivery == .pending && $0.cursor == cursor }
@@ -304,8 +335,13 @@ public actor ToolRuntime {
     }
 
     /// The current snapshot, then a new one after every change (including a
-    /// metrics change). Only the newest snapshot is buffered, so a slow observer
-    /// skips states instead of piling them up.
+    /// late-result count and a change of `hasUnsavedChanges`). Only the newest
+    /// snapshot is buffered, so a slow observer skips states instead of piling
+    /// them up.
+    ///
+    /// Snapshots show memory, which can be ahead of disk: while
+    /// `hasUnsavedChanges` is true, treat outcomes on screen as provisional (a
+    /// crash before the next successful write recovers from the older state).
     public func observe() -> AsyncStream<[ToolJobRecord]> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: [ToolJobRecord].self, bufferingPolicy: .bufferingNewest(1))
@@ -323,9 +359,11 @@ public actor ToolRuntime {
         return stream
     }
 
-    /// Stops all work and observers. Records stay in the journal as they are,
-    /// exactly as if the process had been killed; a new runtime on the same
-    /// journal recovers them. Nothing is written after this returns.
+    /// Stops all work and observers. Records stay in the journal as they are, as
+    /// if the process had been killed, and a new runtime on the same journal
+    /// recovers them. Nothing is written after this returns. Unlike a real kill,
+    /// a tool that ignores cancellation keeps running in this process: a new
+    /// runtime may report it interrupted, or rerun it alongside the old attempt.
     public func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
@@ -546,6 +584,22 @@ public actor ToolRuntime {
         publish()
     }
 
+    /// Retries the save for state that has not changed. Publishes only if the
+    /// retry succeeds: a failed retry changes nothing an observer could act on,
+    /// and publishing it would let an observer that delivers on every snapshot
+    /// spin on a disk that stays full or locked.
+    private func retrySave() {
+        guard !isShutDown else { return }
+        do {
+            try journal.save(Array(records.values))
+        } catch {
+            metrics.journalWriteFailures = Self.bump(metrics.journalWriteFailures)
+            return
+        }
+        unsaved = false
+        publish()
+    }
+
     private func publish() {
         guard !observers.isEmpty else { return }
         let current = snapshot()
@@ -684,6 +738,9 @@ public actor ToolRuntime {
         report.awaitingApproval.removeAll { reconciled.records[$0]?.phase != .awaitingApproval }
         report.requeued.removeAll { reconciled.records[$0]?.phase != .queued }
         report.notYetStarted.removeAll { reconciled.records[$0]?.phase != .queued }
+        // An abandoned branch's calls are dropped, not owed: leave them out.
+        report.interrupted.removeAll { reconciled.records[$0]?.delivery != .pending }
+        report.unknownTool.removeAll { reconciled.records[$0]?.delivery != .pending }
         return Recovered(records: reconciled.records, report: report, nextSequence: reconciled.nextSequence)
     }
 }

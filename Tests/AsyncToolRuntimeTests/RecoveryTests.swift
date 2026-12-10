@@ -87,6 +87,7 @@ final class RecoveryTests: XCTestCase {
         ])
         let runtime = try ToolRuntime(executors: [scan], journal: journal, cursor: mainCursor, clock: ManualClock())
         XCTAssertEqual(runtime.recovery.undelivered, [])
+        XCTAssertEqual(runtime.recovery.interrupted, [], "an abandoned branch's call is dropped, not reported as owed")
         let saved = try journal.load()
         XCTAssertTrue(saved.allSatisfy { $0.delivery == .dropped(.branchAbandoned) })
     }

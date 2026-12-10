@@ -155,5 +155,8 @@ final class StateMachineTests: XCTestCase {
             XCTAssertFalse(outcome.modelFacingText.isEmpty)
         }
         XCTAssertTrue(ToolOutcome.timedOut(afterMilliseconds: 4_000).modelFacingText.contains("4000 ms"))
+        // Neither a timeout nor a cancellation claims the tool really stopped.
+        XCTAssertTrue(ToolOutcome.timedOut(afterMilliseconds: 1).modelFacingText.contains("may still do so"))
+        XCTAssertTrue(ToolOutcome.cancelled(.user).modelFacingText.contains("may already have done so"))
     }
 }

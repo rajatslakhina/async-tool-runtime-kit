@@ -103,9 +103,10 @@ run deliver-needs-settled   $S/ToolJob.swift 'guard phase == .settled else { ret
 run journal-before-reply    $S/ToolRuntime.swift 'try journal.save(Array(proposed.values))' '_ = proposed'
 run duplicate-detected      $S/ToolRuntime.swift 'if let existing = records[call.id] {' 'if let existing = records[call.id], false {'
 run duplicate-input-checked $S/ToolRuntime.swift 'guard existing.toolName == call.toolName, existing.input == call.input else {' 'guard true else {'
-run submit-current-branch   $S/ToolRuntime.swift 'guard callCursor == cursor else { return .rejected(call.id, .notCurrentConversation) }' ''
+run submit-current-branch   $S/ToolRuntime.swift 'guard callCursor == cursor else { return .notCurrentConversation }' ''
 run submit-capacity         $S/ToolRuntime.swift 'guard pending < configuration.maxPendingJobs else' 'guard true else'
-run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .rejected(call.id, .unencodableInput) }' ''
+run submit-finite-input     $S/ToolRuntime.swift 'guard call.input.isEncodableAsJSON else { return .unencodableInput }' ''
+run rejection-remembered    $S/ToolRuntime.swift 'if let earlier = rejections[call.id] {' 'if let earlier = rejections[call.id], false {'
 run approve-launches        $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
         launchWorker(for: id)' 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }'
 run approve-journaled       $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(id) }
@@ -124,6 +125,17 @@ run cancel-journaled        $S/ToolRuntime.swift 'guard commitStrictly(proposed)
 run end-session-journaled   $S/ToolRuntime.swift 'guard affected > 0, commitStrictly(proposed) else { return 0 }' 'records = proposed; persist()
         guard affected > 0 else { return 0 }'
 run unsaved-not-offered     $S/ToolRuntime.swift 'guard !unsaved else { return [] }' ''
+run pending-retries-save    $S/ToolRuntime.swift 'if unsaved { retrySave() }' ''
+run failed-retry-silent     $S/ToolRuntime.swift 'metrics.journalWriteFailures = Self.bump(metrics.journalWriteFailures)
+            return
+        }
+        unsaved = false' 'metrics.journalWriteFailures = Self.bump(metrics.journalWriteFailures)
+            publish()
+            return
+        }
+        unsaved = false'
+run recovery-owed-only      $S/ToolRuntime.swift 'report.interrupted.removeAll { reconciled.records[$0]?.delivery != .pending }' ''
+run cancel-text-hedged      $S/ToolJob.swift 'if it changes anything, it may already have done so, or still do so.' 'it has stopped.'
 run offered-current-only    $S/ToolRuntime.swift '$0.delivery == .pending && $0.cursor == cursor }' '$0.delivery == .pending }'
 run init-validates          $S/ToolRuntime.swift 'try Self.validate(loaded)' ''
 run deinit-ends-observers   $S/ToolRuntime.swift 'for continuation in observers.values { continuation.finish() }

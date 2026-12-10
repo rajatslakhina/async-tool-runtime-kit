@@ -44,7 +44,8 @@ public enum ToolOutcome: Hashable, Sendable, Codable {
             return "The tool did not finish within \(milliseconds) ms. It was asked to stop; "
                 + "if it changes anything, it may still do so."
         case .cancelled(.user):
-            return "The user cancelled this tool call."
+            return "The user cancelled this tool call. If it had already started, it was asked to stop; "
+                + "if it changes anything, it may already have done so, or still do so."
         case .cancelled(.branchAbandoned), .cancelled(.sessionEnded):
             return "This tool call was cancelled because the conversation moved on."
         case .interrupted:

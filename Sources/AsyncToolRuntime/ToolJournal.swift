@@ -15,6 +15,10 @@ import Foundation
 /// do not open the same file from an app extension.
 public protocol ToolJournal: Sendable {
     func load() throws -> [ToolJobRecord]
+    /// Must either store the whole set durably and return, or throw having
+    /// changed nothing the next `load()` would see. Never throw after the new
+    /// contents are visible: the runtime treats a throw as "this change did not
+    /// happen" and tells the user and the model so.
     func save(_ records: [ToolJobRecord]) throws
 }
 

@@ -8,6 +8,13 @@ That turns a one-line API feature into a distributed-systems problem on a single
 
 Demo app: (added after the companion repo is pushed — see below)
 
+**Requirements:** iOS 17 / macOS 14, `swift-tools-version` 6.0 (built and tested with Xcode 27.2, and in CI on GitHub's `macos-26` runner). No dependencies.
+
+**At a glance**
+- **Journal before promise.** Nothing is promised to the model, approved, cancelled or started until it is on disk, and no result is offered until it is on disk.
+- **First outcome wins.** A late result after a timeout or cancellation is discarded; one call gets one final answer, across crashes.
+- **Results stay with their conversation.** An edited request drops its old answers; another chat's answers wait for it.
+
 ```mermaid
 sequenceDiagram
     participant C as Claude
@@ -50,7 +57,7 @@ Each of these is a decision a team lead has to make once, for every agent featur
 | **No promise without a record.** A call is on disk before `submit` returns `.accepted`; an approval, a denial, a cancellation and `endSession` are on disk before they take effect; a start is on disk before `execute` is called. If one of these writes fails, that step does not happen (the call is rejected, the decision throws or returns 0, or the call fails without running). | Those steps save the proposed state first and adopt it only if the save succeeded. | `testSubmitJournalsTheCallBeforeReplyingRunning`, `testJournalFailureRejectsTheCallAndNeverRunsIt`, `testApprovalThatCannotBeRecordedIsRefusedAndTheToolDoesNotRun`, `testCancelThatCannotBeRecordedChangesNothing`, `testDenyThatCannotBeRecordedChangesNothing`, `testEndSessionThatCannotBeRecordedChangesNothing`, `testCallWhoseStartCannotBeRecordedNeverRunsAndIsSafeToStartAfterACrash` |
 | **One outcome per call.** The first outcome wins. A result that arrives after a timeout or cancellation is discarded and counted in `metrics.lateResultsDiscarded`. | One pure transition function, `ToolJobRecord.applying(_:)`, refuses every change to a settled record. | `testTimeoutSettlesTheCallAndALateResultIsDiscarded`, plus a checker that fails against a deliberately broken transition function (`testCheckerCatchesAnImplementationThatLetsALateResultOverwrite`) |
 | **Every accepted call is answered, or deliberately dropped.** A call that was running when the process died settles as `.interrupted` on next launch, or is rerun if its tool declares `.rerunFromStart`. A call left `queued` never started, so it is started. | `ToolRuntime.init` repairs the journal before accepting work (`RecoveryReport`). | `testRecoveryRepairsWhatADeadProcessLeft`, `testRequeuedCallWaitsForResumeThenRunsAgain` |
-| **Same payload until acknowledged, never after.** Across relaunches. A result is only offered once its settlement is on disk; while the journal cannot be written, nothing is offered, so a crash can never replace an answer the model already has with a different one. | Delivery is a pull (`pendingDeliveries`, which first retries any failed write) plus an explicit `acknowledge`, both journaled. | `testDeliveryContractAcrossARelaunch`, `testJournalWriteFailureAfterAcceptanceIsCountedAndHealedByTheNextWrite`, `testCallWhoseStartCannotBeRecordedNeverRunsAndIsSafeToStartAfterACrash` (each with a trace checker that also fails on a broken trace) |
+| **Same payload until acknowledged, never after.** Across relaunches. A result is only offered once its settlement is on disk; while the journal cannot be written, nothing is offered, so a crash can never replace an answer the model already has with a different one. | Delivery is a pull (`pendingDeliveries`, which first retries any failed write) plus an explicit `acknowledge`, both journaled. | `testDeliveryContractAcrossARelaunch`, `testJournalWriteFailureAfterAcceptanceIsCountedAndHealedByTheNextWrite`, `testCallWhoseStartCannotBeRecordedNeverRunsAndIsSafeToStartAfterACrash` (the first and third with a trace checker that also fails on a broken trace) |
 | **Results stay with their conversation.** A result is only offered, and can only be acknowledged, while its own session and branch are current. Editing the request drops the old branch's results and cancels its unfinished work. Switching to another chat loses nothing: that chat's results wait until the user returns. | `ConversationCursor(sessionID, branchID)` on every record; `advance(to:)` and `endSession(_:)`. | `testNewBranchCancelsUnfinishedWorkAndDropsUndeliveredResults`, `testAnotherChatKeepsItsCallsAndGetsTheResultWhenTheUserReturns`, `testEndSessionCancelsUnfinishedCallsAndDropsUnsentResults` |
 | **A duplicate `tool_use_id` never runs twice**; the same id with different input is a conflict, not a retry. | Lookup by id before anything else in `submit`. | `testDuplicateToolUseIDRunsTheToolOnce`, `testSameIDWithDifferentInputIsAConflictNotARetry` |
 | **Bounded.** At most `maxPendingJobs` calls are owed at once (more are rejected with a visible error: backpressure the model can read), inputs over `maxInputBytes` are rejected, and at most `maxRetainedHandedOffJobs` finished records are kept. | Checked in `submit`; oldest-first compaction. | `testPendingLimitAppliesBackpressure`, `testInputLargerThanTheCapIsRejected`, `testHandedOffRecordsAreCompactedOldestFirst` |
@@ -84,7 +91,7 @@ let reply = await runtime.submit(ToolCall(id: id, toolName: name, input: input),
 switch reply.immediateReply {
 case .running?:            send(toolResult: id, running: true)        // the async-tools placeholder
 case .error(let text)?:    send(toolResult: id, content: text, isError: true)
-case nil:                  break                                      // duplicate: already answered
+case nil:                  break   // duplicate: the original reply stands (if your transcript lost it, resend "running")
 }
 
 // Whenever the runtime changes (observe()) or your transport reconnects:
@@ -107,12 +114,12 @@ Approval is state, not a callback: a call whose policy asks for approval sits in
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.2.0")
+.package(url: "https://github.com/rajatslakhina/async-tool-runtime-kit.git", from: "1.2.1")
 ```
 
 ## Design decisions and what I rejected
 
-**Journal before acting, not after.** The alternative, replying "running" (or starting the tool) and journaling in the background, is faster by one file write and wrong. A kill between the two leaves the model waiting for a call the next process has never heard of, or, worse, makes the next process think a side-effecting tool never started and run it again. So every step that tells someone something, or lets a tool act, is a strict write: the call before "running", an approval before the tool may run, a denial or cancellation before it is reported, and a start before `execute`. A settlement is saved best-effort, but it is not *offered* until it is on disk: if the process dies first, recovery answers `.interrupted`, and the model never heard anything else. A lost acknowledgement means the same result is offered once more.
+**Journal before acting, not after.** The alternative, replying "running" (or starting the tool) and journaling in the background, is faster by one file write and wrong. A kill between the two leaves the model waiting for a call the next process has never heard of, or, worse, makes the next process think a side-effecting tool never started and run it again. So every step that tells someone something, or lets a tool act, is a strict write: the call before "running", an approval before the tool may run, a denial or cancellation before it is reported, and a start before `execute`. A settlement is saved best-effort, but it is not *offered* until it is on disk: if the process dies first, recovery answers `.interrupted`, reruns the call (`.rerunFromStart`), or, if it had never started, starts it; the model heard nothing in between. A lost acknowledgement means the same result is offered once more.
 
 **A whole-snapshot JSON file, not SwiftData or SQLite.** SwiftData is the obvious default on iOS 17 and later. I chose a protocol (`ToolJournal`) with a file implementation instead. `ModelContext` is not `Sendable`, so using it from an actor means either a dedicated model actor or hopping to the main actor for every state change; both add suspension points inside what is currently an atomic transition. Writing the whole set is O(records), but the runtime bounds the record count and the input size, and it has a property an append log lacks: any successful write repairs every earlier failed one. If your app already has a database, implement `ToolJournal` on it; the runtime does not care.
 
@@ -136,15 +143,19 @@ Add it with Swift Package Manager:
 - **"Exactly once" needs your transport's help.** The runtime offers each final result, with the same payload, until you acknowledge it, and never after. If the app dies between sending and acknowledging, the result is offered again on next launch. The receiving side must treat a second final result for the same `tool_use_id` as a duplicate.
 - **Serialise sending with conversation changes.** Delivery is a pull: a batch fetched before `advance(to:)` could still be sent after it. Compare the cursor after fetching, as in the example above.
 - **Durable against process death, not power loss.** `FileToolJournal` replaces its file atomically but does not `fsync`; a power loss or kernel panic right after a save can lose that save.
-- **It stores tool data.** The journal holds tool inputs and outputs in plain JSON, for unfinished calls and up to `maxRetainedHandedOffJobs` finished ones. It is excluded from backups by default and readable after first unlock (or only while unlocked, with `.completeFileProtection`; then, while the device is locked, the runtime cannot start, `submit` and `approve` refuse, and queued calls fail instead of starting). Inputs are capped by `maxInputBytes`; outputs are not capped, because they come from your own tools.
+- **It stores tool data.** The journal holds tool inputs and outputs in plain JSON, for unfinished calls and up to `maxRetainedHandedOffJobs` finished ones. It is excluded from backups by default and readable after first unlock (or only while unlocked, with `.completeFileProtection`; then, while the device is locked, the runtime cannot start; `submit`, `approve`, `deny`, `cancel` and `endSession` refuse; queued calls fail instead of starting; and `pendingDeliveries()` offers nothing until a write succeeds). Inputs are capped by `maxInputBytes`; outputs are not capped, because they come from your own tools.
 - **One runtime per journal file.** There is no file lock. Do not open the same file from two runtimes or from an app extension.
 - **No background-execution policy.** The runtime does not request `BGContinuedProcessingTask` or background time; that is the host app's decision. What it does guarantee is that being killed is survivable: the call is answered (interrupted or rerun) on next launch.
 - **No server relay.** While the app is suspended, nothing talks to the API. A relay that holds the conversation open is out of scope.
 - **Owed results of other chats count against the limit.** Results owed to a chat the user has left wait for it, and count toward `maxPendingJobs` until they are delivered or `endSession` drops them. A host with many chats should call `endSession` for chats it closes.
-- **While the journal cannot be written, results wait.** `hasUnsavedChanges` tells you when; `pendingDeliveries()` retries the write each time you call it.
+- **While the journal cannot be written, results wait.** `hasUnsavedChanges` tells you when; `pendingDeliveries()` retries the write each time you call it (a failed retry does not wake observers, so delivering on every `observe()` snapshot does not spin).
+- **Snapshots can be ahead of disk.** `observe()` shows memory. While `hasUnsavedChanges` is true, outcomes on screen are provisional: a crash before the next successful write recovers from the older state.
+- **Rejections are remembered in memory only.** A repeated `tool_use_id` gets the same rejection while the runtime remembers it (up to `maxRetainedHandedOffJobs` of them). They are not journaled (a `journalUnavailable` rejection could not be), so after a relaunch a resubmitted rejected id is evaluated afresh: do not resubmit a `tool_use` you have already answered with an error.
+- **Approvals do not expire.** Calls waiting for the user count toward `maxPendingJobs` until they are approved, denied or cancelled. If users may ignore approval prompts, cancel stale ones.
+- **`endSession` signals failure with 0.** It returns 0 both when there is nothing to end and when the change could not be recorded; in the second case `metrics.journalWriteFailures` has gone up. (Kept non-throwing so 1.x callers do not break.)
 - **Compaction forgets.** After a finished record is compacted (oldest first, beyond `maxRetainedHandedOffJobs`), a duplicate of that `tool_use_id` is treated as new. Real duplicates come from retries within seconds; size the limit to your traffic.
 - **Cancellation is cooperative.** `cancel` and timeouts cancel the tool's task, and the model is told the tool was asked to stop. A tool that ignores cancellation keeps running (and keeps its slot) until it returns, and may still act; its result is discarded and counted in `metrics.lateResultsDiscarded`.
-- **Call `shutdown()` before replacing a runtime.** Releasing a runtime cancels its work, but `shutdown()` is what guarantees nothing more is written.
+- **Call `shutdown()` before replacing a runtime.** Releasing a runtime cancels its work, but `shutdown()` is what guarantees nothing more is written. Unlike a real process kill, a tool that ignores cancellation keeps running after `shutdown()`; a new runtime on the same journal may report it interrupted, or rerun it alongside the old attempt.
 
 ## Verification
 
