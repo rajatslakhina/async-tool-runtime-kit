@@ -260,20 +260,26 @@ final class DurabilityTests: XCTestCase {
         XCTAssertTrue(offered.isEmpty)
     }
 
-    func testEndSessionThatCannotBeRecordedChangesNothing() async throws {
+    func testCloseSessionThatCannotBeRecordedChangesNothing() async throws {
         let journal = FlakyJournal()
         let scan = ScriptedExecutor(name: "scan", ignoresCancellation: false)
         let runtime = try makeRuntime([scan], journal: journal)
         _ = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
         await eventually { scan.inFlight == 1 }
         journal.setFailing(true)
-        let affected = await runtime.endSession("s1")
-        XCTAssertEqual(affected, 0)
+        do {
+            try await runtime.closeSession("s1")
+            XCTFail("an unrecorded close must throw")
+        } catch ToolRuntimeError.journalUnavailable(let id) {
+            XCTAssertNil(id)
+        }
         let phase = await runtime.phase(of: "toolu_1")
         XCTAssertEqual(phase, .running)
         XCTAssertEqual(scan.inFlight, 1, "the tool was not stopped either")
+        let nothingToClose = try await runtime.closeSession("no-such-chat")
+        XCTAssertEqual(nothingToClose, 0, "nothing to close is not an error")
         journal.setFailing(false)
-        let retried = await runtime.endSession("s1")
+        let retried = try await runtime.closeSession("s1")
         XCTAssertEqual(retried, 1)
         await eventually { scan.inFlight == 0 }
     }

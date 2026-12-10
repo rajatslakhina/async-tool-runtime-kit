@@ -45,10 +45,16 @@ public enum SubmitReply: Hashable, Sendable {
     case rejected(ToolUseID, RejectReason)
 
     /// What to put in the `tool_result` you send now, or nil to send nothing new.
+    ///
+    /// nil for a duplicate (the id already has its reply) and for a
+    /// `.conflictingDuplicate` rejection: that id already has, or is owed, an
+    /// answer, and sending an error for it would give the model two different
+    /// final results for one id. Log it as a protocol error instead.
     public var immediateReply: ImmediateReply? {
         switch self {
         case .accepted, .awaitingApproval: return .running
         case .duplicate: return nil
+        case .rejected(_, .conflictingDuplicate): return nil
         case .rejected(_, let reason): return .error(reason.modelFacingText)
         }
     }
@@ -125,8 +131,9 @@ public struct RecoveryReport: Hashable, Sendable {
 public enum ToolRuntimeError: Error, Equatable, Sendable {
     case unknownJob(ToolUseID)
     case refused(ToolUseID, TransitionError)
-    /// The change could not be recorded, so it was not made.
-    case journalUnavailable(ToolUseID)
+    /// The change could not be recorded, so it was not made. The id is nil for
+    /// a change that is not about one call (`closeSession`).
+    case journalUnavailable(ToolUseID?)
     case shutDown
 }
 
@@ -140,7 +147,7 @@ public struct RuntimeMetrics: Hashable, Sendable {
     /// Expected, and not counted as late results.
     public internal(set) var cancelledAttemptsReturned = 0
     /// Journal writes that threw. A failed write of a submit, an approval, a
-    /// denial, a cancellation, `endSession` or a start means that change is not
+    /// denial, a cancellation, `closeSession` or a start means that change is not
     /// made. Any other failed write keeps the in-memory state, offers no results
     /// until a later write succeeds, and that write stores the full set.
     public internal(set) var journalWriteFailures = 0

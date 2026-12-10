@@ -122,8 +122,12 @@ run cancel-journaled        $S/ToolRuntime.swift 'guard commitStrictly(proposed)
         stopTasks(for: id)' 'records = proposed; persist()
         _ = takeSequence()
         stopTasks(for: id)'
-run end-session-journaled   $S/ToolRuntime.swift 'guard affected > 0, commitStrictly(proposed) else { return 0 }' 'records = proposed; persist()
-        guard affected > 0 else { return 0 }'
+run end-session-journaled   $S/ToolRuntime.swift 'guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(nil) }' 'records = proposed; persist()'
+run known-id-before-shutdown $S/ToolRuntime.swift 'runtime on this journal owes its result, so it must not get an error now.
+        if let existing = records[call.id] {' 'runtime on this journal owes its result, so it must not get an error now.
+        guard !isShutDown else { return .rejected(call.id, .shutDown) }
+        if let existing = records[call.id] {'
+run conflict-sends-nothing  $S/RuntimeTypes.swift 'case .rejected(_, .conflictingDuplicate): return nil' ''
 run unsaved-not-offered     $S/ToolRuntime.swift 'guard !unsaved else { return [] }' ''
 run pending-retries-save    $S/ToolRuntime.swift 'if unsaved { retrySave() }' ''
 run failed-retry-silent     $S/ToolRuntime.swift 'metrics.journalWriteFailures = Self.bump(metrics.journalWriteFailures)

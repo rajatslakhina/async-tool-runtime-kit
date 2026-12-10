@@ -120,13 +120,15 @@ public actor ToolRuntime {
     /// Records a `tool_use` and starts it (or parks it for approval).
     /// Send `reply.immediateReply` to the model straight away.
     public func submit(_ call: ToolCall, cursor callCursor: ConversationCursor) -> SubmitReply {
-        guard !isShutDown else { return .rejected(call.id, .shutDown) }
+        // A known id is answered from its record even after shutdown: the next
+        // runtime on this journal owes its result, so it must not get an error now.
         if let existing = records[call.id] {
             guard existing.toolName == call.toolName, existing.input == call.input else {
                 return .rejected(call.id, .conflictingDuplicate)
             }
             return .duplicate(call.id, phase: existing.phase)
         }
+        guard !isShutDown else { return .rejected(call.id, .shutDown) }
         if let earlier = rejections[call.id] {
             // The model already has an error for this id: give the same answer,
             // even if capacity or the journal has recovered since.
@@ -239,7 +241,7 @@ public actor ToolRuntime {
     /// - A different **session** (the user opened another chat): nothing is lost.
     ///   The other chat's calls keep running and their results stay owed; they are
     ///   offered again when you `advance` back to that session and branch. Use
-    ///   `endSession(_:)` when a chat is deleted.
+    ///   `closeSession(_:)` when a chat is deleted.
     public func advance(to newCursor: ConversationCursor) {
         guard !isShutDown, newCursor != cursor else { return }
         cursor = newCursor
@@ -247,12 +249,12 @@ public actor ToolRuntime {
     }
 
     /// The chat was deleted or closed for good: cancel its unfinished calls and
-    /// drop its unsent results. Returns how many calls were affected. Returns 0
-    /// and changes nothing if the change cannot be recorded (see
-    /// `metrics.journalWriteFailures`); call it again later.
+    /// drop its unsent results. Returns how many calls were affected (0 if there
+    /// was nothing to close). Throws `ToolRuntimeError.journalUnavailable` (and
+    /// changes nothing) if the change cannot be recorded; call it again later.
     @discardableResult
-    public func endSession(_ sessionID: String) -> Int {
-        guard !isShutDown else { return 0 }
+    public func closeSession(_ sessionID: String) throws -> Int {
+        guard !isShutDown else { throw ToolRuntimeError.shutDown }
         var proposed = records
         var sequence = nextSequence
         var stopped: [ToolUseID] = []
@@ -271,12 +273,21 @@ public actor ToolRuntime {
             proposed[record.id] = current
         }
         let affected = proposed.values.filter { $0.cursor.sessionID == sessionID && records[$0.id] != $0 }.count
-        guard affected > 0, commitStrictly(proposed) else { return 0 }
+        guard affected > 0 else { return 0 }
+        guard commitStrictly(proposed) else { throw ToolRuntimeError.journalUnavailable(nil) }
         nextSequence = sequence
         for id in stopped { stopTasks(for: id) }
         compact()
         persist()
         return affected
+    }
+
+    /// Like `closeSession(_:)`, but returns 0 both when there is nothing to close
+    /// and when the change could not be recorded.
+    @available(*, deprecated, renamed: "closeSession(_:)", message: "closeSession(_:) throws when the change cannot be recorded")
+    @discardableResult
+    public func endSession(_ sessionID: String) -> Int {
+        (try? closeSession(sessionID)) ?? 0
     }
 
     public var currentCursor: ConversationCursor { cursor }

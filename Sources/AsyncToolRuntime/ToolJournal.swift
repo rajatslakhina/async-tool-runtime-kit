@@ -75,8 +75,9 @@ public final class InMemoryToolJournal: ToolJournal, @unchecked Sendable {
 /// a tool that finishes in the background while the screen is locked can still
 /// record its result. With `.completeFileProtection` the file cannot be read or
 /// written while the device is locked, so while locked: `ToolRuntime.init`
-/// throws, `submit` rejects calls (`.journalUnavailable`), approvals throw,
-/// queued calls fail instead of starting, and other writes are counted in
+/// throws; `submit`, `approve`, `deny`, `cancel` and `closeSession` refuse;
+/// queued calls fail instead of starting; `pendingDeliveries()` offers nothing
+/// until a write succeeds; and other writes are counted in
 /// `RuntimeMetrics.journalWriteFailures` and repaired by the next successful save.
 public struct FileToolJournal: ToolJournal {
     public static let formatVersion = 1

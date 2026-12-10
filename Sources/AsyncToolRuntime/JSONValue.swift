@@ -5,7 +5,9 @@ import Foundation
 /// The runtime stores it in the journal and compares it to spot a duplicate
 /// `tool_use_id` that arrives with different input (a conflict, not a retry).
 /// Non-finite numbers cannot be encoded as JSON, so a call carrying one is
-/// rejected at submit time instead of being half-persisted.
+/// rejected at submit time instead of being half-persisted. Every number is
+/// held as a `Double`, so integers beyond ±2^53 lose precision: pass large
+/// identifiers to tools as strings.
 public enum JSONValue: Sendable, Hashable, Codable {
     case null
     case bool(Bool)

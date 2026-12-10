@@ -59,6 +59,7 @@ final class RuntimeTests: XCTestCase {
         _ = await runtime.submit(call("toolu_1", "scan", .string("a")), cursor: mainCursor)
         let conflict = await runtime.submit(call("toolu_1", "scan", .string("b")), cursor: mainCursor)
         XCTAssertEqual(conflict, .rejected(toolID("toolu_1"), .conflictingDuplicate))
+        XCTAssertNil(conflict.immediateReply, "the id is owed a real result: sending an error too would be a second final answer")
         await eventually { scan.inFlight == 1 }
         XCTAssertEqual(scan.inputs, [.string("a")])
         scan.completeAll()
@@ -354,7 +355,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(offeredBack, ["for chat 1"])
     }
 
-    func testEndSessionCancelsUnfinishedCallsAndDropsUnsentResults() async throws {
+    func testCloseSessionCancelsUnfinishedCallsAndDropsUnsentResults() async throws {
         let scan = ScriptedExecutor(name: "scan", policy: ToolPolicy(maxConcurrent: 2), ignoresCancellation: false)
         let runtime = try makeRuntime([scan])
         _ = await runtime.submit(call("toolu_done", "scan"), cursor: mainCursor)
@@ -364,7 +365,7 @@ final class RuntimeTests: XCTestCase {
         scan.completeNext(with: .success(ToolOutput("unsent")))
         await eventually { await runtime.pendingDeliveries().count == 1 }
         await runtime.advance(to: ConversationCursor(sessionID: "s2", branchID: "b1"))
-        let affected = await runtime.endSession("s1")
+        let affected = try await runtime.closeSession("s1")
         XCTAssertEqual(affected, 2)
         let doneDelivery = await runtime.delivery(of: "toolu_done")
         let busyOutcome = await runtime.outcome(of: "toolu_busy")
@@ -442,6 +443,11 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(phaseInMemory, .running, "a result arriving after shutdown changes nothing, in memory either")
         let reply = await runtime.submit(call("toolu_2", "scan"), cursor: mainCursor)
         XCTAssertEqual(reply, .rejected(toolID("toolu_2"), .shutDown))
+        // A stream retry of the accepted call is still a duplicate, not an error:
+        // the next runtime on this journal owes its real result.
+        let retried = await runtime.submit(call("toolu_1", "scan"), cursor: mainCursor)
+        XCTAssertEqual(retried, .duplicate(toolID("toolu_1"), phase: .running))
+        XCTAssertNil(retried.immediateReply)
     }
 
     func testJournalWriteFailureAfterAcceptanceIsCountedAndHealedByTheNextWrite() async throws {
